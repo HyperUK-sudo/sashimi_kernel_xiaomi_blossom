@@ -2479,6 +2479,8 @@ return:
 *******************************************************/
 static int32_t nvt_ts_resume(struct device *dev)
 {
+	int32_t ret = 0;
+
 	if (bTouchIsAwake) {
 		NVT_LOG("Touch is already resume\n");
 		return 0;
@@ -2499,10 +2501,18 @@ static int32_t nvt_ts_resume(struct device *dev)
 #if NVT_TOUCH_SUPPORT_HW_RST
 	gpio_set_value(ts->reset_gpio, 1);
 #endif
-	if (nvt_update_firmware(ts->boot_update_firmware_name)) {
-		NVT_ERR("download firmware failed, ignore check fw state\n");
-	} else {
-		nvt_check_fw_reset_state(RESET_STATE_REK);
+	ret = nvt_update_firmware(ts->boot_update_firmware_name);
+	if (ret) {
+		NVT_ERR("download firmware failed (%d), abort resume\n", ret);
+		mutex_unlock(&ts->lock);
+		return ret;
+	}
+
+	ret = nvt_check_fw_reset_state(RESET_STATE_REK);
+	if (ret) {
+		NVT_ERR("firmware reset state check failed (%d), abort resume\n", ret);
+		mutex_unlock(&ts->lock);
+		return ret;
 	}
 
 #if WAKEUP_GESTURE
