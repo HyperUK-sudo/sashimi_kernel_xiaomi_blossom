@@ -640,13 +640,21 @@ int32_t nvt_check_fw_reset_state(RST_COMPLETE_STATE check_reset_state)
 	int32_t retry_max = (check_reset_state == RESET_STATE_INIT) ? 10 : 50;
 
 	//---set xdata index to EVENT BUF ADDR---
-	nvt_set_page(ts->mmap->EVENT_BUF_ADDR | EVENT_MAP_RESET_COMPLETE);
+	ret = nvt_set_page(ts->mmap->EVENT_BUF_ADDR | EVENT_MAP_RESET_COMPLETE);
+	if (ret < 0) {
+		NVT_ERR("set reset-state page failed, ret=%d\n", ret);
+		return ret;
+	}
 
 	while (1) {
 		//---read reset state---
 		buf[0] = EVENT_MAP_RESET_COMPLETE;
 		buf[1] = 0x00;
-		CTP_SPI_READ(ts->client, buf, 6);
+		ret = CTP_SPI_READ(ts->client, buf, 6);
+		if (ret < 0) {
+			NVT_ERR("read reset state failed, ret=%d\n", ret);
+			return ret;
+		}
 
 		if ((buf[1] >= check_reset_state) && (buf[1] <= RESET_STATE_MAX)) {
 			ret = 0;
@@ -680,18 +688,31 @@ int32_t nvt_read_pid(void)
 	uint8_t buf[3] = {0};
 
 	//---set xdata index to EVENT BUF ADDR---
-	nvt_set_page(ts->mmap->EVENT_BUF_ADDR | EVENT_MAP_PROJECTID);
+	int32_t ret = nvt_set_page(ts->mmap->EVENT_BUF_ADDR | EVENT_MAP_PROJECTID);
+	if (ret < 0) {
+		NVT_ERR("set project-id page failed, ret=%d\n", ret);
+		return ret;
+	}
 
 	//---read project id---
 	buf[0] = EVENT_MAP_PROJECTID;
 	buf[1] = 0x00;
 	buf[2] = 0x00;
-	CTP_SPI_READ(ts->client, buf, 3);
+	ret = CTP_SPI_READ(ts->client, buf, 3);
+	if (ret < 0) {
+		NVT_ERR("read project id failed, ret=%d\n", ret);
+		nvt_set_page(ts->mmap->EVENT_BUF_ADDR);
+		return ret;
+	}
 
 	ts->nvt_pid = (buf[2] << 8) + buf[1];
 
 	//---set xdata index to EVENT BUF ADDR---
-	nvt_set_page(ts->mmap->EVENT_BUF_ADDR);
+	ret = nvt_set_page(ts->mmap->EVENT_BUF_ADDR);
+	if (ret < 0) {
+		NVT_ERR("restore event-buffer page failed, ret=%d\n", ret);
+		return ret;
+	}
 
 	NVT_LOG("PID=%04X\n", ts->nvt_pid);
 
@@ -715,11 +736,20 @@ int32_t nvt_get_fw_info(void)
 
 info_retry:
 	//---set xdata index to EVENT BUF ADDR---
-	nvt_set_page(ts->mmap->EVENT_BUF_ADDR | EVENT_MAP_FWINFO);
+	ret = nvt_set_page(ts->mmap->EVENT_BUF_ADDR | EVENT_MAP_FWINFO);
+	if (ret < 0) {
+		NVT_ERR("set firmware-info page failed, ret=%d\n", ret);
+		return ret;
+	}
 
 	//---read fw info---
 	buf[0] = EVENT_MAP_FWINFO;
-	CTP_SPI_READ(ts->client, buf, 17);
+	ret = CTP_SPI_READ(ts->client, buf, 17);
+	if (ret < 0) {
+		NVT_ERR("read firmware info failed, ret=%d\n", ret);
+		nvt_set_page(ts->mmap->EVENT_BUF_ADDR);
+		return ret;
+	}
 	ts->fw_ver = buf[1];
 	ts->x_num = buf[3];
 	ts->y_num = buf[4];
@@ -779,7 +809,12 @@ info_retry:
 #endif
 
 	//---Get Novatek PID---
-	nvt_read_pid();
+	{
+		int32_t pid_ret = nvt_read_pid();
+
+		if (pid_ret < 0)
+			return pid_ret;
+	}
 
 	return ret;
 }
