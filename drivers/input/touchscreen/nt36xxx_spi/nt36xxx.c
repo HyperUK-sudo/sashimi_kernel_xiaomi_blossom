@@ -1145,6 +1145,10 @@ static int32_t nvt_parse_dt(struct device *dev)
 #if NVT_TOUCH_SUPPORT_HW_RST
 	ts->reset_gpio = of_get_named_gpio_flags(np, "novatek,reset-gpio", 0, &ts->reset_flags);
 	NVT_LOG("novatek,reset-gpio=%d\n", ts->reset_gpio);
+	if (!gpio_is_valid(ts->reset_gpio)) {
+		NVT_ERR("invalid novatek,reset-gpio=%d\n", ts->reset_gpio);
+		return -EINVAL;
+	}
 #endif
 	ts->irq_gpio = of_get_named_gpio_flags(np, "novatek,irq-gpio", 0, &ts->irq_flags);
 	NVT_LOG("novatek,irq-gpio=%d\n", ts->irq_gpio);
@@ -1191,13 +1195,15 @@ static int nvt_gpio_config(struct nvt_ts_data *ts)
 	int32_t ret = 0;
 
 #if NVT_TOUCH_SUPPORT_HW_RST
-	/* request RST-pin (Output/High) */
-	if (gpio_is_valid(ts->reset_gpio)) {
-		ret = gpio_request_one(ts->reset_gpio, GPIOF_OUT_INIT_LOW, "NVT-tp-rst");
-		if (ret) {
-			NVT_ERR("Failed to request NVT-tp-rst GPIO\n");
-			goto err_request_reset_gpio;
-		}
+	/* Request the reset line and hold it low until the reset sequence. */
+	if (!gpio_is_valid(ts->reset_gpio)) {
+		NVT_ERR("invalid reset GPIO: %d\n", ts->reset_gpio);
+		return -EINVAL;
+	}
+	ret = gpio_request_one(ts->reset_gpio, GPIOF_OUT_INIT_LOW, "NVT-tp-rst");
+	if (ret) {
+		NVT_ERR("Failed to request NVT-tp-rst GPIO (%d)\n", ret);
+		return ret;
 	}
 #endif
 
@@ -1921,7 +1927,11 @@ static int32_t nvt_ts_probe(struct spi_device *client)
 	NVT_LOG("mode=%d, max_speed_hz=%d\n", ts->client->mode, ts->client->max_speed_hz);
 
 	//---parse dts---
-	nvt_parse_dt(&client->dev);
+	ret = nvt_parse_dt(&client->dev);
+	if (ret) {
+		NVT_ERR("device-tree parsing failed (%d)\n", ret);
+		goto err_spi_setup;
+	}
 
 	//---config regulator---
 #if WAKEUP_GESTURE
