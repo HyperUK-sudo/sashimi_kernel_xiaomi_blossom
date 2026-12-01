@@ -1325,7 +1325,6 @@ static void nvt_release_all_fingers(void)
 		input_mt_report_slot_state(ts->input_dev, MT_TOOL_FINGER, false);
 	}
 #else
-	input_report_key(ts->input_dev, BTN_TOUCH, 0);
 	input_mt_sync(ts->input_dev);
 #endif
 	input_report_key(ts->input_dev, BTN_TOUCH, 0);
