@@ -218,7 +218,7 @@ void susfs_update_sus_kstat(void __user **user_info);
 /* spoof_uname */
 #ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME
 void susfs_set_uname(void __user **user_info);
-void susfs_spoof_uname(struct new_utsname* tmp);
+void susfs_spoof_uname(char *release, char *version, size_t size);
 #endif // #ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME
 
 /* enable_log */
