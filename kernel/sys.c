@@ -1333,7 +1333,7 @@ SYSCALL_DEFINE1(uname, struct old_utsname __user *, name)
 	memcpy(&tmp, utsname(), sizeof(tmp));
 #ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME
 	if (static_branch_likely(&susfs_is_uname_spoof_buffer_set))
-		susfs_spoof_uname(&tmp);
+		susfs_spoof_uname(tmp.release, tmp.version, sizeof(tmp.release));
 #endif
 	up_read(&uts_sem);
 	if (copy_to_user(name, &tmp, sizeof(tmp)))
