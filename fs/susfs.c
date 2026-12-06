@@ -1392,13 +1392,13 @@ out_copy_to_user:
 	SUSFS_LOGI("CMD_SUSFS_SET_UNAME -> ret: %d\n", info.err);
 }
 
-void susfs_spoof_uname(struct new_utsname* tmp) {
+void susfs_spoof_uname(char *release, char *version, size_t size) {
 	unsigned seq;
 
 	do {
 		seq = read_seqbegin(&susfs_uname_seqlock);
-		strscpy(tmp->release, my_uname.release, sizeof(tmp->release));
-		strscpy(tmp->version, my_uname.version, sizeof(tmp->version));
+		strscpy(release, my_uname.release, size);
+		strscpy(version, my_uname.version, size);
 	} while (read_seqretry(&susfs_uname_seqlock, seq));
 }
 #endif // #ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME
