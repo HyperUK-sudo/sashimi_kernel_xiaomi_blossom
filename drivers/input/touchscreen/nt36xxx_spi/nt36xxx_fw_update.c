@@ -739,24 +739,45 @@ function. It's complete download firmware flow.
 return:
 	Executive outcomes. 0---succeed. else---fail.
 *******************************************************/
+static unsigned int fw_download_spi_mhz_x10 = 100;
+module_param(fw_download_spi_mhz_x10, uint, 0644);
+MODULE_PARM_DESC(fw_download_spi_mhz_x10, "SPI clock in 0.1 MHz units for fw download (e.g. 96=9.6MHz, 100=10.0MHz, 200=20.0MHz, 0=default)");
+
 static int32_t nvt_download_firmware_hw_crc(void)
 {
 	uint8_t retry = 0;
 	int32_t ret = 0;
 	u32 orig_speed_hz = ts->client->max_speed_hz;
+	u32 target_x10 = READ_ONCE(fw_download_spi_mhz_x10);
+	u32 target_hz = target_x10 ? clamp_t(u32, target_x10, 10U, 240U) * 100000U : 0;
 
-	if (orig_speed_hz < 10000000) {
-		ts->client->max_speed_hz = 10000000;
-		if (spi_setup(ts->client))
+	if (target_hz > 0 && target_hz != orig_speed_hz) {
+		ts->client->max_speed_hz = target_hz;
+		if (spi_setup(ts->client) == 0) {
+			NVT_LOG("SPI speed changed for fw download: %u.%u MHz -> %u.%u MHz (%u Hz)\n",
+				orig_speed_hz / 1000000U, (orig_speed_hz % 1000000U) / 100000U,
+				ts->client->max_speed_hz / 1000000U, (ts->client->max_speed_hz % 1000000U) / 100000U,
+				ts->client->max_speed_hz);
+		} else {
+			NVT_ERR("SPI setup failed for %u Hz, keeping %u Hz\n",
+				target_hz, orig_speed_hz);
 			ts->client->max_speed_hz = orig_speed_hz;
+		}
 	}
 
 	do_gettimeofday(&start);
 
 	while (1) {
-		if (retry > 0 && ts->client->max_speed_hz != orig_speed_hz) {
-			ts->client->max_speed_hz = orig_speed_hz;
-			spi_setup(ts->client);
+		if (retry > 0) {
+			u32 fallback_hz = (retry == 1 && ts->client->max_speed_hz > 10000000U) ? 10000000U : orig_speed_hz;
+			if (ts->client->max_speed_hz != fallback_hz) {
+				NVT_ERR("Retry %u: falling back SPI speed %u -> %u Hz\n",
+					retry, ts->client->max_speed_hz, fallback_hz);
+				ts->client->max_speed_hz = fallback_hz;
+				spi_setup(ts->client);
+				if (fallback_hz == 10000000U && READ_ONCE(fw_download_spi_mhz_x10) > 100U)
+					WRITE_ONCE(fw_download_spi_mhz_x10, 100U);
+			}
 		}
 
 		/* bootloader reset to reset MCU */
@@ -806,8 +827,13 @@ fail:
 
 	do_gettimeofday(&end);
 	if (ts->client->max_speed_hz != orig_speed_hz) {
+		u32 prev_hz = ts->client->max_speed_hz;
 		ts->client->max_speed_hz = orig_speed_hz;
 		spi_setup(ts->client);
+		NVT_LOG("SPI speed restored after fw download: %u.%u MHz -> %u.%u MHz (%u Hz)\n",
+			prev_hz / 1000000U, (prev_hz % 1000000U) / 100000U,
+			ts->client->max_speed_hz / 1000000U, (ts->client->max_speed_hz % 1000000U) / 100000U,
+			ts->client->max_speed_hz);
 	}
 
 	return ret;
