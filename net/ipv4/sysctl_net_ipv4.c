@@ -28,6 +28,7 @@
 #include <net/protocol.h>
 #include <net/netevent.h>
 
+static int one = 1;
 static int two = 2;
 static int four = 4;
 static int thousand = 1000;
