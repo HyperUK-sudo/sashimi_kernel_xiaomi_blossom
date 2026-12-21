@@ -1713,6 +1713,9 @@ static struct charger_ops sgm41513_chg_ops = {
     /* charger type detection */
     .enable_chg_type_det = sgm41513_enable_chg_type_det,
     /* hs14 code for SR-AL6528A-01-255 by wenyaqi at 2022/10/26 end */
+
+    /* Bypass charger detection */
+    .bypass_chgdet = sgm41513_bypass_chgdet,
 };
 
 static struct of_device_id sgm41513_charger_match_table[] = {
