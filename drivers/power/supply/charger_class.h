@@ -156,6 +156,17 @@ struct charger_ops {
 	int (*enable_force_typec_otp)(struct charger_device *dev, bool en);
 	int (*enable_hidden_mode)(struct charger_device *dev, bool en);
 	int (*get_ctd_dischg_status)(struct charger_device *dev, u8 *status);
+
+	/* MediaTek charger extensions used by vendor charger drivers */
+	int (*set_hiz_mode)(struct charger_device *dev, bool en);
+	int (*get_hiz_mode)(struct charger_device *dev);
+	int (*get_ship_mode)(struct charger_device *dev);
+	int (*set_ship_mode)(struct charger_device *dev, bool en);
+	int (*get_chr_status)(struct charger_device *dev, int *chg_stat);
+	int (*get_vbus_status)(struct charger_device *dev);
+	int (*dynamic_set_hwovp_threshold)(struct charger_device *dev,
+					   int adapter_type);
+	int (*bypass_chgdet)(struct charger_device *dev, bool bypass_chgdet_en);
 };
 
 static inline void *charger_dev_get_drvdata(
