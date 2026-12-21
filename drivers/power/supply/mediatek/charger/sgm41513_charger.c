@@ -534,7 +534,7 @@ static int sgm41513_force_dpdm(struct sgm41513 *sgm)
 EXPORT_SYMBOL_GPL(sgm41513_force_dpdm);
 /* hs14 code for SR-AL6528A-01-306 by gaozhengwei at 2022/09/06 end */
 
-static int sgm41513_enable_batfet(struct sgm41513 *sgm)
+int sgm41513_enable_batfet(struct sgm41513 *sgm)
 {
     const u8 val = REG07_BATFET_ON << REG07_BATFET_DIS_SHIFT;
 
@@ -543,7 +543,7 @@ static int sgm41513_enable_batfet(struct sgm41513 *sgm)
 }
 EXPORT_SYMBOL_GPL(sgm41513_enable_batfet);
 
-static int sgm41513_disable_batfet(struct sgm41513 *sgm)
+int sgm41513_disable_batfet(struct sgm41513 *sgm)
 {
     const u8 val = REG07_BATFET_OFF << REG07_BATFET_DIS_SHIFT;
 
@@ -552,7 +552,7 @@ static int sgm41513_disable_batfet(struct sgm41513 *sgm)
 }
 EXPORT_SYMBOL_GPL(sgm41513_disable_batfet);
 
-static int sgm41513_set_batfet_delay(struct sgm41513 *sgm, uint8_t delay)
+int sgm41513_set_batfet_delay(struct sgm41513 *sgm, uint8_t delay)
 {
     u8 val;
 
@@ -1195,8 +1195,10 @@ static int sgm41513_charging(struct charger_device *chg_dev, bool enable)
     pr_err("%s charger %s\n", enable ? "enable" : "disable",
             !ret ? "successfully" : "failed");
 
-    ret = sgm41513_read_byte(sgm, SGM41513_REG_01, &val);
+    if (ret)
+        return ret;
 
+    ret = sgm41513_read_byte(sgm, SGM41513_REG_01, &val);
     if (!ret)
         sgm->charge_enabled = !!(val & REG01_CHG_CONFIG_MASK);
 
@@ -1693,6 +1695,19 @@ static struct charger_ops sgm41513_chg_ops = {
 
     /* Event */
     .event = sgm41513_do_event,
+
+    /* HIZ mode */
+    .set_hiz_mode = sgm41513_set_hiz_mode,
+    .get_hiz_mode = sgm41513_get_hiz_mode,
+
+    /* Ship mode */
+    .get_ship_mode = sgm41513_get_shipmode,
+    .set_ship_mode = sgm41513_set_shipmode,
+
+    /* Charger status and input status */
+    .get_chr_status = sgm41513_get_charging_status,
+    .get_vbus_status = sgm41513_get_vbus_status,
+    .dynamic_set_hwovp_threshold = sgm41513_dynamic_set_hwovp_threshold,
 
     /* hs14 code for SR-AL6528A-01-255 by wenyaqi at 2022/10/26 start */
     /* charger type detection */
