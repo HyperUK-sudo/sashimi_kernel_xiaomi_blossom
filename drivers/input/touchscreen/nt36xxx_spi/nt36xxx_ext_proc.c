@@ -20,6 +20,7 @@
 
 #include <linux/proc_fs.h>
 #include <linux/seq_file.h>
+#include <linux/module.h>
 
 #include "nt36xxx.h"
 
@@ -47,7 +48,6 @@
 
 #define XDATA_SECTOR_SIZE   256
 
-static uint8_t xdata_tmp[2048] = {0};
 static int32_t xdata[2048] = {0};
 
 static struct proc_dir_entry *NVT_proc_fw_version_entry;
@@ -70,6 +70,10 @@ static uint8_t nvt_xiaomi_conf_info_fw_ver = 0;
 static uint8_t nvt_xiaomi_conf_info_fae_id = 0;
 static uint64_t nvt_xiaomi_conf_info_reservation = 0;
 
+static bool nvt_mdata_bulk = true;
+module_param_named(mdata_bulk, nvt_mdata_bulk, bool, 0644);
+MODULE_PARM_DESC(mdata_bulk, "Batch XDATA metadata reads into large SPI transfers");
+
 /*******************************************************
 Description:
 	Novatek touchscreen change mode function.
@@ -81,41 +85,68 @@ int32_t nvt_change_mode(uint8_t mode)
 {
 	uint8_t buf[8] = {0};
 	int32_t ret = 0;
+	int32_t retries = 0;
+	struct spi_message m;
+	struct spi_transfer t[3];
+	uint32_t page_addr = ts->mmap->EVENT_BUF_ADDR | EVENT_MAP_HOST_CMD;
 
-	//---set xdata index to EVENT BUF ADDR---
-	ret = nvt_set_page(ts->mmap->EVENT_BUF_ADDR | EVENT_MAP_HOST_CMD);
-	if (ret < 0)
-		return ret;
+	memset(t, 0, sizeof(t));
+	mutex_lock(&ts->xbuf_lock);
+	ts->xbuf[0] = SPI_WRITE_MASK(0xFF);
+	ts->xbuf[1] = (page_addr >> 15) & 0xFF;
+	ts->xbuf[2] = (page_addr >> 7) & 0xFF;
+	ts->xbuf[4] = SPI_WRITE_MASK(EVENT_MAP_HOST_CMD);
+	ts->xbuf[5] = mode;
 
-	//---set mode---
-	buf[0] = EVENT_MAP_HOST_CMD;
-	buf[1] = mode;
-	ret = CTP_SPI_WRITE(ts->client, buf, 2);
+	t[0].tx_buf = &ts->xbuf[0];
+	t[0].len = 3;
+	t[0].cs_change = 1;
+	t[1].tx_buf = &ts->xbuf[4];
+	t[1].len = 2;
+
+	spi_message_init(&m);
+	spi_message_add_tail(&t[0], &m);
+	if (mode == NORMAL_MODE) {
+		ts->xbuf[8] = SPI_WRITE_MASK(EVENT_MAP_HANDSHAKING_or_SUB_CMD_BYTE);
+		ts->xbuf[9] = HANDSHAKING_HOST_READY;
+		t[1].cs_change = 1;
+		t[2].tx_buf = &ts->xbuf[8];
+		t[2].len = 2;
+		spi_message_add_tail(&t[1], &m);
+		spi_message_add_tail(&t[2], &m);
+	} else {
+		spi_message_add_tail(&t[1], &m);
+	}
+
+	while (retries < 5) {
+		ret = spi_sync(ts->client, &m);
+		if (ret == 0)
+			break;
+		retries++;
+		usleep_range(200, 400);
+	}
+	mutex_unlock(&ts->xbuf_lock);
 	if (ret < 0)
 		return ret;
 
 	if (mode == NORMAL_MODE) {
 		int retry;
-		buf[0] = EVENT_MAP_HANDSHAKING_or_SUB_CMD_BYTE;
-		buf[1] = HANDSHAKING_HOST_READY;
-		ret = CTP_SPI_WRITE(ts->client, buf, 2);
-		if (ret < 0)
-			return ret;
 
-		for (retry = 0; retry < 40; retry++) {
+		for (retry = 0; retry < 100; retry++) {
 			int32_t r;
-			udelay(80);
+			if (retry < 2)
+				udelay(25);
+			else
+				usleep_range(200, 300);
 			buf[0] = EVENT_MAP_HOST_CMD;
 			buf[1] = 0xFF;
 			r = CTP_SPI_READ(ts->client, buf, 2);
 			if (r < 0)
 				return r;
-			if (buf[1] == 0x00) {
-				nvt_set_page(ts->mmap->EVENT_BUF_ADDR);
+			if (buf[1] == 0x00)
 				return 0;
-			}
 		}
-		nvt_set_page(ts->mmap->EVENT_BUF_ADDR);
+		NVT_ERR("NORMAL_MODE restore timeout, HOST_CMD=0x%02X\n", buf[1]);
 		return -ETIMEDOUT;
 	}
 	return 0;
@@ -128,26 +159,24 @@ Description:
 return:
 	Executive outcomes. 0---pipe 0. 1---pipe 1.
 *******************************************************/
-int32_t nvt_get_fw_pipe(void)
+int32_t nvt_get_fw_pipe_nopage(void)
 {
 	uint8_t buf[8] = {0};
 	int32_t ret = 0;
-
-	//---set xdata index to EVENT BUF ADDR---
-	ret = nvt_set_page(ts->mmap->EVENT_BUF_ADDR | EVENT_MAP_HANDSHAKING_or_SUB_CMD_BYTE);
-	if (ret < 0)
-		return ret;
-
-	//---read fw status---
 	buf[0] = EVENT_MAP_HANDSHAKING_or_SUB_CMD_BYTE;
 	buf[1] = 0x00;
 	ret = CTP_SPI_READ(ts->client, buf, 2);
 	if (ret < 0)
 		return ret;
-
-	//NVT_LOG("FW pipe=%d, buf[1]=0x%02X\n", (buf[1]&0x01), buf[1]);
-
 	return (buf[1] & 0x01);
+}
+
+int32_t nvt_get_fw_pipe(void)
+{
+	int32_t ret = nvt_set_page(ts->mmap->EVENT_BUF_ADDR | EVENT_MAP_HANDSHAKING_or_SUB_CMD_BYTE);
+	if (ret < 0)
+		return ret;
+	return nvt_get_fw_pipe_nopage();
 }
 
 /*******************************************************
@@ -157,93 +186,118 @@ Description:
 return:
 	n.a.
 *******************************************************/
-extern bool nvt_diff_touch_preempted(void);
-
-int32_t nvt_read_mdata(uint32_t xdata_addr, uint32_t xdata_btn_addr)
+static int32_t nvt_read_mdata_buf_internal(uint32_t xdata_addr,
+		uint32_t xdata_btn_addr, int32_t *out_buf, size_t capacity)
 {
-	int32_t i = 0, j = 0, ret = 0;
-	uint8_t buf[SPI_TANSFER_LENGTH + 1] = {0};
-	uint32_t head_addr = xdata_addr - (xdata_addr % XDATA_SECTOR_SIZE);
-	int32_t dummy_len = xdata_addr - head_addr;
+	struct spi_message m;
+	struct spi_transfer t[24];
+	uint8_t page_cmds[12][4];
+	uint16_t chunks[12];
+	uint32_t rbuf_offs[12];
+	int32_t i = 0, s = 0, sec_cnt = 0, ret = 0;
 	int32_t data_len = ts->x_num * ts->y_num * 2;
-	int32_t residual_len = (head_addr + dummy_len + data_len) % XDATA_SECTOR_SIZE;
+	int32_t rem = data_len, out_idx = 0;
+	uint32_t addr = xdata_addr, cur_page = ~0U, rbuf_pos = 0;
+	int t_idx = 0;
 
-	if (dummy_len < 0 || data_len <= 0 || (size_t)(dummy_len + data_len) > sizeof(xdata_tmp))
+	if (!out_buf || data_len <= 0 ||
+	    (size_t)(data_len / 2 + TOUCH_KEY_NUM) > capacity)
 		return -EINVAL;
 
-	{
-		uint32_t cur_page = ~0U;
-		const uint8_t *src;
+	memset(t, 0, sizeof(t));
+	spi_message_init(&m);
+	mutex_lock(&ts->xbuf_lock);
 
-		for (i = 0; i < ((dummy_len + data_len) / XDATA_SECTOR_SIZE); i++) {
-			for (j = 0; j < (XDATA_SECTOR_SIZE / SPI_TANSFER_LENGTH); j++) {
-				uint32_t addr = head_addr + (XDATA_SECTOR_SIZE * i) + (SPI_TANSFER_LENGTH * j);
-				if (unlikely(nvt_diff_touch_preempted())) {
-					ret = -EINTR;
-					goto err_out;
-				}
-				if ((addr >> 8) != cur_page) {
-					ret = nvt_set_page(addr);
-					if (ret < 0)
-						goto err_out;
-					cur_page = addr >> 8;
-				}
-				buf[0] = addr & 0xFF;
-				ret = CTP_SPI_READ(ts->client, buf, SPI_TANSFER_LENGTH + 1);
-				if (ret < 0)
-					goto err_out;
-				memcpy(&xdata_tmp[XDATA_SECTOR_SIZE * i + SPI_TANSFER_LENGTH * j], buf + 1, SPI_TANSFER_LENGTH);
-			}
+	while (rem > 0) {
+		uint32_t srem = XDATA_SECTOR_SIZE - (addr % XDATA_SECTOR_SIZE);
+		uint32_t bank_rem = 0x8000U - (addr & 0x7FFFU);
+		uint32_t lim;
+		uint16_t chunk;
+		uint32_t page = addr >> 7;
+
+		if (READ_ONCE(nvt_mdata_bulk))
+			lim = min_t(uint32_t, bank_rem, 2048U);
+		else
+			lim = min_t(uint32_t, srem, (uint32_t)SPI_TANSFER_LENGTH);
+		chunk = (uint16_t)min_t(int32_t, rem, lim);
+
+		if (unlikely((chunk & 1U) || sec_cnt >= 12 ||
+			     rbuf_pos + chunk + 1 + DUMMY_BYTES > sizeof(ts->rbuf))) {
+			mutex_unlock(&ts->xbuf_lock);
+			return -EINVAL;
 		}
-
-		if (residual_len != 0) {
-			int rem = residual_len;
-			for (j = 0; rem > 0; j++) {
-				uint16_t chunk = (rem > SPI_TANSFER_LENGTH) ? SPI_TANSFER_LENGTH : (uint16_t)rem;
-				uint32_t addr = xdata_addr + data_len - residual_len + (SPI_TANSFER_LENGTH * j);
-				if (unlikely(nvt_diff_touch_preempted())) {
-					ret = -EINTR;
-					goto err_out;
-				}
-				if ((addr >> 8) != cur_page) {
-					ret = nvt_set_page(addr);
-					if (ret < 0)
-						goto err_out;
-					cur_page = addr >> 8;
-				}
-				buf[0] = addr & 0xFF;
-				ret = CTP_SPI_READ(ts->client, buf, chunk + 1);
-				if (ret < 0)
-					goto err_out;
-				memcpy(&xdata_tmp[(dummy_len + data_len - residual_len) + SPI_TANSFER_LENGTH * j], buf + 1, chunk);
-				rem -= chunk;
-			}
+		if (page != cur_page) {
+			page_cmds[sec_cnt][0] = SPI_WRITE_MASK(0xFF);
+			page_cmds[sec_cnt][1] = (addr >> 15) & 0xFF;
+			page_cmds[sec_cnt][2] = (addr >> 7) & 0xFF;
+			t[t_idx].tx_buf = page_cmds[sec_cnt];
+			t[t_idx].len = 3;
+			t[t_idx].cs_change = 1;
+			spi_message_add_tail(&t[t_idx], &m);
+			t_idx++;
+			cur_page = page;
 		}
-
-		src = &xdata_tmp[dummy_len];
-		for (i = 0; i < (data_len / 2); i++, src += 2)
-			xdata[i] = (int16_t)(src[0] | (src[1] << 8));
+		ts->xbuf[rbuf_pos] = SPI_READ_MASK((uint8_t)(addr & 0x7F));
+		t[t_idx].tx_buf = &ts->xbuf[rbuf_pos];
+		t[t_idx].rx_buf = &ts->rbuf[rbuf_pos];
+		t[t_idx].len = chunk + 1 + DUMMY_BYTES;
+		chunks[sec_cnt] = chunk;
+		rbuf_offs[sec_cnt] = rbuf_pos + 1 + DUMMY_BYTES;
+		rbuf_pos += chunk + 1 + DUMMY_BYTES;
+		addr += chunk;
+		rem -= chunk;
+		sec_cnt++;
+		if (rem > 0)
+			t[t_idx].cs_change = 1;
+		spi_message_add_tail(&t[t_idx], &m);
+		t_idx++;
 	}
 
+	ret = spi_sync(ts->client, &m);
+	if (ret == 0) {
+		for (s = 0; s < sec_cnt; s++) {
+			const uint8_t *p = &ts->rbuf[rbuf_offs[s]];
+			uint16_t c = chunks[s];
+			for (i = 0; i < c; i += 2)
+				out_buf[out_idx++] = (int16_t)(p[i] | (p[i + 1] << 8));
+		}
+	}
+	mutex_unlock(&ts->xbuf_lock);
+	if (ret < 0)
+		goto err_out;
+
 #if TOUCH_KEY_NUM > 0
-	ret = nvt_set_page(xdata_btn_addr);
-	if (ret < 0)
-		goto err_out;
-	buf[0] = (xdata_btn_addr & 0xFF);
-	ret = CTP_SPI_READ(ts->client, buf, (TOUCH_KEY_NUM * 2 + 1));
-	if (ret < 0)
-		goto err_out;
-	for (i = 0; i < TOUCH_KEY_NUM; i++)
-		xdata[ts->x_num * ts->y_num + i] = (int16_t)(buf[1 + i * 2] + 256 * buf[1 + i * 2 + 1]);
+	{
+		uint8_t raw[TOUCH_KEY_NUM * 2];
+		if ((xdata_btn_addr >> 7) != cur_page) {
+			ret = nvt_set_page(xdata_btn_addr);
+			if (ret < 0)
+				goto err_out;
+		}
+		ret = nvt_spi_read_xdata((uint8_t)(xdata_btn_addr & 0x7F), raw, TOUCH_KEY_NUM * 2);
+		if (ret < 0)
+			goto err_out;
+		for (i = 0; i < TOUCH_KEY_NUM; i++)
+			out_buf[out_idx++] = (int16_t)(raw[i * 2] | (raw[i * 2 + 1] << 8));
+	}
 #endif
-
 	return 0;
-
 err_out:
-	if (printk_ratelimit())
+	if (READ_ONCE(debug_logs) && printk_ratelimit())
 		NVT_ERR("nvt_read_mdata failed (%d)\n", ret);
 	nvt_set_page(ts->mmap->EVENT_BUF_ADDR);
 	return ret;
+}
+
+int32_t nvt_read_mdata_buf(uint32_t xdata_addr, uint32_t xdata_btn_addr,
+			   int32_t *out_buf)
+{
+	return nvt_read_mdata_buf_internal(xdata_addr, xdata_btn_addr, out_buf, 1024);
+}
+
+int32_t nvt_read_mdata(uint32_t xdata_addr, uint32_t xdata_btn_addr)
+{
+	return nvt_read_mdata_buf(xdata_addr, xdata_btn_addr, xdata);
 }
 
 int32_t nvt_get_mdata(int32_t *buf, uint8_t *m_x_num, uint8_t *m_y_num)
@@ -371,7 +425,7 @@ static int32_t nvt_fw_version_open(struct inode *inode, struct file *file)
 		return -ERESTARTSYS;
 	}
 
-	if (!bTouchIsAwake) {
+	if (!bTouchIsAwake || nvt_is_busy_or_blanked()) {
 		mutex_unlock(&ts->lock);
 		return -EBUSY;
 	}
@@ -415,7 +469,7 @@ static int32_t nvt_baseline_open(struct inode *inode, struct file *file)
 		return -ERESTARTSYS;
 	}
 
-	if (!bTouchIsAwake) {
+	if (!bTouchIsAwake || nvt_is_busy_or_blanked()) {
 		mutex_unlock(&ts->lock);
 		return -EBUSY;
 	}
@@ -477,7 +531,7 @@ static int32_t nvt_raw_open(struct inode *inode, struct file *file)
 		return -ERESTARTSYS;
 	}
 
-	if (!bTouchIsAwake) {
+	if (!bTouchIsAwake || nvt_is_busy_or_blanked()) {
 		mutex_unlock(&ts->lock);
 		return -EBUSY;
 	}
@@ -542,7 +596,7 @@ static int32_t nvt_diff_open(struct inode *inode, struct file *file)
 		return -ERESTARTSYS;
 	}
 
-	if (!bTouchIsAwake) {
+	if (!bTouchIsAwake || nvt_is_busy_or_blanked()) {
 		mutex_unlock(&ts->lock);
 		return -EBUSY;
 	}
@@ -611,7 +665,7 @@ static int32_t nvt_xiaomi_config_info_open(struct inode *inode, struct file *fil
 		return -ERESTARTSYS;
 	}
 
-	if (!bTouchIsAwake) {
+	if (!bTouchIsAwake || nvt_is_busy_or_blanked()) {
 		mutex_unlock(&ts->lock);
 		return -EBUSY;
 	}
@@ -654,86 +708,9 @@ Description:
 return:
 	n.a.
 *******************************************************/
-void nvt_read_diff_mdata(uint32_t xdata_addr, uint32_t xdata_btn_addr)
+static int32_t nvt_read_diff_mdata(uint32_t xdata_addr, uint32_t xdata_btn_addr)
 {
-	int32_t i = 0;
-	int32_t j = 0;
-	int32_t k = 0;
-	uint8_t buf[SPI_TANSFER_LENGTH + 1] = {0};
-	uint32_t head_addr = 0;
-	int32_t dummy_len = 0;
-	int32_t data_len = 0;
-	int32_t residual_len = 0;
-
-	//---set diff_data sector address & length---
-	head_addr = xdata_addr - (xdata_addr % XDATA_SECTOR_SIZE);
-	dummy_len = xdata_addr - head_addr;
-	data_len = ts->x_num * ts->y_num * 2;
-	residual_len = (head_addr + dummy_len + data_len) % XDATA_SECTOR_SIZE;
-
-	//printk("head_addr=0x%05X, dummy_len=0x%05X, data_len=0x%05X, residual_len=0x%05X\n", head_addr, dummy_len, data_len, residual_len);
-
-	//read diff_data : step 1
-	for (i = 0; i < ((dummy_len + data_len) / XDATA_SECTOR_SIZE); i++) {
-		//---read diff_data by SPI_TANSFER_LENGTH
-		for (j = 0; j < (XDATA_SECTOR_SIZE / SPI_TANSFER_LENGTH); j++) {
-			//---change diff_data index---
-			nvt_set_page(head_addr + (XDATA_SECTOR_SIZE * i) + (SPI_TANSFER_LENGTH * j));
-
-			//---read data---
-			buf[0] = SPI_TANSFER_LENGTH * j;
-			CTP_SPI_READ(ts->client, buf, SPI_TANSFER_LENGTH + 1);
-
-			//---copy buf to xdata_tmp---
-			for (k = 0; k < SPI_TANSFER_LENGTH; k++) {
-				xdata_tmp[XDATA_SECTOR_SIZE * i + SPI_TANSFER_LENGTH * j + k] = buf[k + 1];
-				//printk("0x%02X, 0x%04X\n", buf[k+1], (XDATA_SECTOR_SIZE*i + SPI_TANSFER_LENGTH*j + k));
-			}
-		}
-		//printk("addr=0x%05X\n", (head_addr+XDATA_SECTOR_SIZE*i));
-	}
-
-	//read diff_data : step2
-	if (residual_len != 0) {
-		//---read diff_data by SPI_TANSFER_LENGTH
-		for (j = 0; j < (residual_len / SPI_TANSFER_LENGTH + 1); j++) {
-			//---change diff_data index---
-			nvt_set_page(xdata_addr + data_len - residual_len + (SPI_TANSFER_LENGTH * j));
-
-			//---read data---
-			buf[0] = SPI_TANSFER_LENGTH * j;
-			CTP_SPI_READ(ts->client, buf, SPI_TANSFER_LENGTH + 1);
-
-			//---copy buf to xdata_tmp---
-			for (k = 0; k < SPI_TANSFER_LENGTH; k++) {
-				xdata_tmp[(dummy_len + data_len - residual_len) + SPI_TANSFER_LENGTH * j + k] = buf[k + 1];
-				//printk("0x%02X, 0x%04x\n", buf[k+1], ((dummy_len+data_len-residual_len) + SPI_TANSFER_LENGTH*j + k));
-			}
-		}
-		//printk("addr=0x%05X\n", (xdata_addr+data_len-residual_len));
-	}
-
-	//---remove dummy data and 2bytes-to-1data---
-	for (i = 0; i < (data_len / 2); i++) {
-		diff_data[i] = (int16_t)(xdata_tmp[dummy_len + i * 2] + 256 * xdata_tmp[dummy_len + i * 2 + 1]);
-	}
-
-#if TOUCH_KEY_NUM > 0
-	//read button diff_data : step3
-	//---change diff_data index---
-	nvt_set_page(xdata_btn_addr);
-	//---read data---
-	buf[0] = (xdata_btn_addr & 0xFF);
-	CTP_SPI_READ(ts->client, buf, (TOUCH_KEY_NUM * 2 + 1));
-
-	//---2bytes-to-1data---
-	for (i = 0; i < TOUCH_KEY_NUM; i++) {
-		diff_data[ts->x_num * ts->y_num + i] = (int16_t)(buf[1 + i * 2] + 256 * buf[1 + i * 2 + 1]);
-	}
-#endif
-
-	//---set diff_data index to EVENT BUF ADDR---
-	nvt_set_page(ts->mmap->EVENT_BUF_ADDR);
+	return nvt_read_mdata_buf_internal(xdata_addr, xdata_btn_addr, diff_data, 2048);
 }
 
 /*******************************************************
@@ -746,89 +723,31 @@ return:
 *******************************************************/
 static int32_t c_tp_data_dump_show(struct seq_file *m, void *v)
 {
-	int32_t i = 0;
-	int32_t j = 0;
+	int32_t i, j;
 
 	seq_printf(m, "\nRAW DATA\n");
-#if 0 //0
-	for (i = 0; i < ts->y_num; i++) {
-		for (j = 0; j < ts->x_num; j++) {
-			seq_printf(m, "%6d", xdata[ts->x_num * i + j]);
-		}
-		seq_puts(m, "\n");
-	}
-#endif
-#if 1 //90
 	for (i = 0; i < ts->x_num; i++) {
-		for (j = 0; j < ts->y_num; j++) {
+		for (j = 0; j < ts->y_num; j++)
 			seq_printf(m, "%6d", xdata[ts->x_num * j + (ts->x_num - 1 - i)]);
-		}
 		seq_puts(m, "\n");
 	}
-#endif
-#if 0 //180
-	for (i = 0; i < ts->y_num; i++) {
-		for (j = 0; j < ts->x_num; j++) {
-			seq_printf(m, "%6d", xdata[ts->x_num * (ts->y_num - 1 - i) + j]);
-		}
-		seq_puts(m, "\n");
-	}
-#endif
-#if 0 //270
-	for (i = 0; i < ts->x_num; i++) {
-		for (j = 0; j < ts->y_num; j++) {
-			seq_printf(m, "%6d", xdata[ts->x_num * (ts->y_num - 1 - j) + i]);
-		}
-		seq_puts(m, "\n");
-	}
-#endif
-
 
 #if TOUCH_KEY_NUM > 0
-	for (i = 0; i < TOUCH_KEY_NUM; i++) {
+	for (i = 0; i < TOUCH_KEY_NUM; i++)
 		seq_printf(m, "%6d", xdata[ts->x_num * ts->y_num + i]);
-	}
 	seq_puts(m, "\n");
 #endif
 
 	seq_printf(m, "\nDIFF DATA\n");
-#if 0 //0
-	for (i = 0; i < ts->y_num; i++) {
-		for (j = 0; j < ts->x_num; j++) {
-			seq_printf(m, "%6d", diff_data[ts->x_num * i + j]);
-		}
-		seq_puts(m, "\n");
-	}
-#endif
-#if 1 //90
 	for (i = 0; i < ts->x_num; i++) {
-		for (j = 0; j < ts->y_num; j++) {
+		for (j = 0; j < ts->y_num; j++)
 			seq_printf(m, "%6d", diff_data[ts->x_num * j + (ts->x_num - 1 - i)]);
-		}
 		seq_puts(m, "\n");
 	}
-#endif
-#if 0 //180
-	for (i = 0; i < ts->y_num; i++) {
-		for (j = 0; j < ts->x_num; j++) {
-			seq_printf(m, "%6d", diff_data[ts->x_num * (ts->y_num - 1 - i) + j]);
-		}
-		seq_puts(m, "\n");
-	}
-#endif
-#if 0 //270
-	for (i = 0; i < ts->x_num; i++) {
-		for (j = 0; j < ts->y_num; j++) {
-			seq_printf(m, "%6d", diff_data[ts->x_num * (ts->y_num - 1 - j) + i]);
-		}
-		seq_puts(m, "\n");
-	}
-#endif
 
 #if TOUCH_KEY_NUM > 0
-	for (i = 0; i < TOUCH_KEY_NUM; i++) {
+	for (i = 0; i < TOUCH_KEY_NUM; i++)
 		seq_printf(m, "%6d", diff_data[ts->x_num * ts->y_num + i]);
-	}
 	seq_puts(m, "\n");
 #endif
 
@@ -851,11 +770,12 @@ return:
 *******************************************************/
 static int32_t lct_tp_data_dump_open(struct inode *inode, struct file *file)
 {
-	if (mutex_lock_interruptible(&ts->lock)) {
-		return -ERESTARTSYS;
-	}
+	int32_t ret, mode_ret, pipe;
 
-	if (!bTouchIsAwake) {
+	if (mutex_lock_interruptible(&ts->lock))
+		return -ERESTARTSYS;
+
+	if (!bTouchIsAwake || nvt_is_busy_or_blanked()) {
 		mutex_unlock(&ts->lock);
 		return -EBUSY;
 	}
@@ -864,43 +784,52 @@ static int32_t lct_tp_data_dump_open(struct inode *inode, struct file *file)
 
 #if NVT_TOUCH_ESD_PROTECT
 	nvt_esd_check_enable(false);
-#endif /* #if NVT_TOUCH_ESD_PROTECT */
+#endif
 
-	if (nvt_clear_fw_status()) {
-		mutex_unlock(&ts->lock);
-		return -EAGAIN;
+	ret = nvt_clear_fw_status();
+	if (ret < 0)
+		goto out_unlock;
+
+	ret = nvt_change_mode(TEST_MODE_2);
+	if (ret < 0)
+		goto restore_normal;
+
+	ret = nvt_check_fw_status();
+	if (ret < 0)
+		goto restore_normal;
+
+	ret = nvt_get_fw_info();
+	if (ret < 0)
+		goto restore_normal;
+
+	pipe = nvt_get_fw_pipe();
+	if (pipe < 0) {
+		ret = pipe;
+		goto restore_normal;
 	}
 
-	nvt_change_mode(TEST_MODE_2);
-
-	if (nvt_check_fw_status()) {
-		nvt_change_mode(NORMAL_MODE);
-		mutex_unlock(&ts->lock);
-		return -EAGAIN;
+	if (pipe == 0) {
+		ret = nvt_read_mdata(ts->mmap->RAW_PIPE0_ADDR, ts->mmap->RAW_BTN_PIPE0_ADDR);
+		if (ret < 0)
+			goto restore_normal;
+		ret = nvt_read_diff_mdata(ts->mmap->DIFF_PIPE0_ADDR, ts->mmap->DIFF_BTN_PIPE0_ADDR);
+	} else {
+		ret = nvt_read_mdata(ts->mmap->RAW_PIPE1_ADDR, ts->mmap->RAW_BTN_PIPE1_ADDR);
+		if (ret < 0)
+			goto restore_normal;
+		ret = nvt_read_diff_mdata(ts->mmap->DIFF_PIPE1_ADDR, ts->mmap->DIFF_BTN_PIPE1_ADDR);
 	}
 
-	if (nvt_get_fw_info()) {
-		nvt_change_mode(NORMAL_MODE);
-		mutex_unlock(&ts->lock);
-		return -EAGAIN;
-	}
-
-	if (nvt_get_fw_pipe() == 0)
-		nvt_read_mdata(ts->mmap->RAW_PIPE0_ADDR, ts->mmap->RAW_BTN_PIPE0_ADDR);
-	else
-		nvt_read_mdata(ts->mmap->RAW_PIPE1_ADDR, ts->mmap->RAW_BTN_PIPE1_ADDR);
-
-	if (nvt_get_fw_pipe() == 0)
-		nvt_read_diff_mdata(ts->mmap->DIFF_PIPE0_ADDR, ts->mmap->DIFF_BTN_PIPE0_ADDR);
-	else
-		nvt_read_diff_mdata(ts->mmap->DIFF_PIPE1_ADDR, ts->mmap->DIFF_BTN_PIPE1_ADDR);
-
-	nvt_change_mode(NORMAL_MODE);
-
+restore_normal:
+	mode_ret = nvt_change_mode(NORMAL_MODE);
+	if (ret >= 0 && mode_ret < 0)
+		ret = mode_ret;
+out_unlock:
 	mutex_unlock(&ts->lock);
+	if (ret < 0)
+		return ret;
 
 	NVT_LOG("--\n");
-
 	return seq_open(file, &lct_tp_data_dump_seq_ops);
 }
 
@@ -978,10 +907,10 @@ nvt_get_pf_switch_out:
 
 static ssize_t nvt_pf_switch_proc_read(struct file *filp, char __user *buf, size_t count, loff_t *f_pos)
 {
-	static int finished = 0;
-	int32_t cnt = 0;
+		int32_t cnt = 0;
 	int32_t len = 0;
-	uint8_t pf_switch;
+	uint8_t pf_switch = 0;
+	int32_t sw_ret;
 	char tmp_buf[64];
 
 	NVT_LOG("++\n");
@@ -990,18 +919,14 @@ static ssize_t nvt_pf_switch_proc_read(struct file *filp, char __user *buf, size
 	* no more information. Otherwise, processes will
 	* continue to read from us in an endless loop.
 	*/
-	if (finished) {
-		NVT_LOG("read END\n");
-		finished = 0;
+	if (*f_pos > 0)
 		return 0;
-	}
-	finished = 1;
 
 	if (mutex_lock_interruptible(&ts->lock)) {
 		return -ERESTARTSYS;
 	}
 
-	if (!bTouchIsAwake) {
+	if (!bTouchIsAwake || nvt_is_busy_or_blanked()) {
 		mutex_unlock(&ts->lock);
 		return -EBUSY;
 	}
@@ -1010,9 +935,11 @@ static ssize_t nvt_pf_switch_proc_read(struct file *filp, char __user *buf, size
 	nvt_esd_check_enable(false);
 #endif /* #if NVT_TOUCH_ESD_PROTECT */
 
-	nvt_get_pf_switch(&pf_switch);
+	sw_ret = nvt_get_pf_switch(&pf_switch);
 
 	mutex_unlock(&ts->lock);
+	if (sw_ret < 0)
+		return sw_ret;
 //2019.12.21 longcheer taocheng edit for enable pf_proc
 	cnt = snprintf(tmp_buf, sizeof(tmp_buf), "pf_switch: %d\n", pf_switch);
 	if (copy_to_user(buf, tmp_buf, min_t(size_t, cnt, count))) {
@@ -1042,7 +969,7 @@ static ssize_t nvt_pf_switch_proc_write(struct file *filp,const char __user *buf
 
 	/*2019.12.21 longcheer taocheng add for enable pf_proc start*/
 	/*function description*/
-	tmp_buf = kzalloc(count, GFP_KERNEL);
+	tmp_buf = kzalloc(count + 1, GFP_KERNEL);
 	if (!tmp_buf) {
 		NVT_ERR("Allocate tmp_buf fail!\n");
 		ret = -ENOMEM;
@@ -1166,10 +1093,10 @@ nvt_get_sensitivity_switch_out:
 
 static ssize_t nvt_sensitivity_switch_proc_read(struct file *filp, char __user *buf, size_t count, loff_t *f_pos)
 {
-	static int finished = 0;
-	int32_t cnt = 0;
+		int32_t cnt = 0;
 	int32_t len = 0;
-	uint8_t sensitivity_switch;
+	uint8_t sensitivity_switch = 0;
+	int32_t sw_ret;
 	char tmp_buf[64];
 
 	NVT_LOG("++\n");
@@ -1179,18 +1106,14 @@ static ssize_t nvt_sensitivity_switch_proc_read(struct file *filp, char __user *
 	* no more information. Otherwise, processes will
 	* continue to read from us in an endless loop.
 	*/
-	if (finished) {
-		NVT_LOG("read END\n");
-		finished = 0;
+	if (*f_pos > 0)
 		return 0;
-	}
-	finished = 1;
 
 	if (mutex_lock_interruptible(&ts->lock)) {
 		return -ERESTARTSYS;
 	}
 
-	if (!bTouchIsAwake) {
+	if (!bTouchIsAwake || nvt_is_busy_or_blanked()) {
 		mutex_unlock(&ts->lock);
 		return -EBUSY;
 	}
@@ -1199,10 +1122,12 @@ static ssize_t nvt_sensitivity_switch_proc_read(struct file *filp, char __user *
 	nvt_esd_check_enable(false);
 #endif /* #if NVT_TOUCH_ESD_PROTECT */
 
-	nvt_get_sensitivity_switch(&sensitivity_switch);
+	sw_ret = nvt_get_sensitivity_switch(&sensitivity_switch);
 
 	mutex_unlock(&ts->lock);
 
+	if (sw_ret < 0)
+		return sw_ret;
 	cnt = snprintf(tmp_buf, sizeof(tmp_buf), "sensitivity_switch: %d\n", sensitivity_switch);
 	if (copy_to_user(buf, tmp_buf, min_t(size_t, cnt, count))) {
 		NVT_ERR("copy_to_user() error!\n");
@@ -1230,7 +1155,7 @@ static ssize_t nvt_sensitivity_switch_proc_write(struct file *filp,const char __
 	}
 	/*2019.12.21 longcheer taocheng add for enable sensitivity_proc start*/
 	/*function description*/
-	tmp_buf = kzalloc(count, GFP_KERNEL);
+	tmp_buf = kzalloc(count + 1, GFP_KERNEL);
 	if (!tmp_buf) {
 		NVT_ERR("Allocate tmp_buf fail!\n");
 		ret = -ENOMEM;
@@ -1355,10 +1280,10 @@ nvt_get_er_range_switch_out:
 
 static ssize_t nvt_er_range_switch_proc_read(struct file *filp, char __user *buf, size_t count, loff_t *f_pos)
 {
-	static int finished = 0;
-	int32_t cnt = 0;
+		int32_t cnt = 0;
 	int32_t len = 0;
-	uint8_t er_range_switch;
+	uint8_t er_range_switch = 0;
+	int32_t sw_ret;
 	char tmp_buf[64];
 
 	NVT_LOG("++\n");
@@ -1368,18 +1293,14 @@ static ssize_t nvt_er_range_switch_proc_read(struct file *filp, char __user *buf
 	* no more information. Otherwise, processes will
 	* continue to read from us in an endless loop.
 	*/
-	if (finished) {
-		NVT_LOG("read END\n");
-		finished = 0;
+	if (*f_pos > 0)
 		return 0;
-	}
-	finished = 1;
 
 	if (mutex_lock_interruptible(&ts->lock)) {
 		return -ERESTARTSYS;
 	}
 
-	if (!bTouchIsAwake) {
+	if (!bTouchIsAwake || nvt_is_busy_or_blanked()) {
 		mutex_unlock(&ts->lock);
 		return -EBUSY;
 	}
@@ -1388,10 +1309,12 @@ static ssize_t nvt_er_range_switch_proc_read(struct file *filp, char __user *buf
 	nvt_esd_check_enable(false);
 #endif /* #if NVT_TOUCH_ESD_PROTECT */
 
-	nvt_get_er_range_switch(&er_range_switch);
+	sw_ret = nvt_get_er_range_switch(&er_range_switch);
 
 	mutex_unlock(&ts->lock);
 
+	if (sw_ret < 0)
+		return sw_ret;
 	cnt = snprintf(tmp_buf, sizeof(tmp_buf), "er_range_switch: %d\n", er_range_switch);
 	if (copy_to_user(buf, tmp_buf, min_t(size_t, cnt, count))) {
 		NVT_ERR("copy_to_user() error!\n");
@@ -1420,7 +1343,7 @@ static ssize_t nvt_er_range_switch_proc_write(struct file *filp,const char __use
 
 	/*2019.12.21 longcheer taocheng add for enable er_range_proc start*/
 	/*function description*/
-	tmp_buf = kzalloc(count, GFP_KERNEL);
+	tmp_buf = kzalloc(count + 1, GFP_KERNEL);
 	if (!tmp_buf) {
 		NVT_ERR("Allocate tmp_buf fail!\n");
 		ret = -ENOMEM;
@@ -1550,98 +1473,74 @@ nvt_get_max_power_switch_out:
 
 static ssize_t nvt_max_power_switch_proc_read(struct file *filp, char __user *buf, size_t count, loff_t *f_pos)
 {
-	static int finished = 0;
-	int32_t cnt = 0;
-	int32_t len = 0;
-	uint8_t max_power_switch;
+		int32_t cnt = 0;
+	uint8_t max_power_switch = 0;
+	int32_t sw_ret;
+	char tmp_buf[64];
 
-	NVT_LOG("++\n");
-
-	/*
-	* We return 0 to indicate end of file, that we have
-	* no more information. Otherwise, processes will
-	* continue to read from us in an endless loop.
-	*/
-	if (finished) {
-		NVT_LOG("read END\n");
-		finished = 0;
+	if (*f_pos > 0)
 		return 0;
-	}
-	finished = 1;
 
-	if (mutex_lock_interruptible(&ts->lock)) {
+	if (mutex_lock_interruptible(&ts->lock))
 		return -ERESTARTSYS;
-	}
 
-	if (!bTouchIsAwake) {
+	if (!bTouchIsAwake || nvt_is_busy_or_blanked()) {
 		mutex_unlock(&ts->lock);
 		return -EBUSY;
 	}
 
 #if NVT_TOUCH_ESD_PROTECT
 	nvt_esd_check_enable(false);
-#endif /* #if NVT_TOUCH_ESD_PROTECT */
+#endif
 
-	nvt_get_max_power_switch(&max_power_switch);
+	sw_ret = nvt_get_max_power_switch(&max_power_switch);
 
 	mutex_unlock(&ts->lock);
 
-	cnt = snprintf(buf, PAGE_SIZE - len, "max_power_switch: %d\n", max_power_switch);
-	len += cnt;
+	if (sw_ret < 0)
+		return sw_ret;
+	cnt = snprintf(tmp_buf, sizeof(tmp_buf), "max_power_switch: %d\n", max_power_switch);
+	if (copy_to_user(buf, tmp_buf, min_t(size_t, cnt, count)))
+		return -EFAULT;
 
-	NVT_LOG("--\n");
-	return len;
+	return min_t(size_t, cnt, count);
 }
 
-static ssize_t nvt_max_power_switch_proc_write(struct file *filp,const char __user *buf, size_t count, loff_t *f_pos)
+static ssize_t nvt_max_power_switch_proc_write(struct file *filp, const char __user *buf, size_t count, loff_t *f_pos)
 {
-	int32_t ret;
+	int32_t __maybe_unused ret;
 	int32_t tmp;
 	uint8_t max_power_switch;
+	char tmp_buf[4] = {0};
 
-	NVT_LOG("++\n");
+	if (count == 0 || count > 2)
+		return -EINVAL;
 
-	if (count == 0 || count > 2) {
-		NVT_ERR("Invalid value! count = %zu\n", count);
-		ret = -EINVAL;
-		goto out;
-	}
+	if (copy_from_user(tmp_buf, buf, count))
+		return -EFAULT;
 
-	ret = sscanf(buf, "%d", &tmp);
-	if (ret != 1) {
-		NVT_ERR("Invalid value! ret = %d\n", ret);
-		ret = -EINVAL;
-		goto out;
-	}
-	if (tmp < 0 || tmp > 1) {
-		NVT_ERR("Invalid value! tmp = %d\n", tmp);
-		ret = -EINVAL;
-		goto out;
-	}
+	if (sscanf(tmp_buf, "%d", &tmp) != 1 || tmp < 0 || tmp > 1)
+		return -EINVAL;
+
 	max_power_switch = (uint8_t)tmp;
-	NVT_LOG("max_power_switch = %d\n", max_power_switch);
 
-	if (mutex_lock_interruptible(&ts->lock)) {
+	if (mutex_lock_interruptible(&ts->lock))
 		return -ERESTARTSYS;
-	}
 
-	if (!bTouchIsAwake) {
+	if (!bTouchIsAwake || nvt_is_busy_or_blanked()) {
 		mutex_unlock(&ts->lock);
 		return -EBUSY;
 	}
 
 #if NVT_TOUCH_ESD_PROTECT
 	nvt_esd_check_enable(false);
-#endif /* #if NVT_TOUCH_ESD_PROTECT */
+#endif
 
 	nvt_set_max_power_switch(max_power_switch);
 
 	mutex_unlock(&ts->lock);
 
-	ret = count;
-out:
-	NVT_LOG("--\n");
-	return ret;
+	return count;
 }
 
 static const struct file_operations nvt_max_power_switch_fops = {
@@ -1727,10 +1626,10 @@ nvt_get_edge_reject_switch_out:
 
 static ssize_t nvt_edge_reject_switch_proc_read(struct file *filp, char __user *buf, size_t count, loff_t *f_pos)
 {
-	static int finished = 0;
-	int32_t cnt = 0;
+		int32_t cnt = 0;
 	int32_t len = 0;
-	uint8_t edge_reject_switch;
+	uint8_t edge_reject_switch = 0;
+	int32_t sw_ret;
 	char tmp_buf[64];
 
 	NVT_LOG("++\n");
@@ -1740,18 +1639,14 @@ static ssize_t nvt_edge_reject_switch_proc_read(struct file *filp, char __user *
 	* no more information. Otherwise, processes will
 	* continue to read from us in an endless loop.
 	*/
-	if (finished) {
-		NVT_LOG("read END\n");
-		finished = 0;
+	if (*f_pos > 0)
 		return 0;
-	}
-	finished = 1;
 
 	if (mutex_lock_interruptible(&ts->lock)) {
 		return -ERESTARTSYS;
 	}
 
-	if (!bTouchIsAwake) {
+	if (!bTouchIsAwake || nvt_is_busy_or_blanked()) {
 		mutex_unlock(&ts->lock);
 		return -EBUSY;
 	}
@@ -1760,10 +1655,12 @@ static ssize_t nvt_edge_reject_switch_proc_read(struct file *filp, char __user *
 	nvt_esd_check_enable(false);
 #endif /* #if NVT_TOUCH_ESD_PROTECT */
 
-	nvt_get_edge_reject_switch(&edge_reject_switch);
+	sw_ret = nvt_get_edge_reject_switch(&edge_reject_switch);
 
 	mutex_unlock(&ts->lock);
 
+	if (sw_ret < 0)
+		return sw_ret;
 	cnt = snprintf(tmp_buf, sizeof(tmp_buf), "edge_reject_switch: %d\n",edge_reject_switch);
 	if (copy_to_user(buf, tmp_buf, min_t(size_t, cnt, count))) {
 		NVT_LOG("copy_to_user() error!\n");
@@ -1791,7 +1688,7 @@ static ssize_t nvt_edge_reject_switch_proc_write(struct file *filp,const char __
 		goto out;
 	}
 
-	tmp_buf = kzalloc(count, GFP_KERNEL);
+	tmp_buf = kzalloc(count + 1, GFP_KERNEL);
 	if (!tmp_buf) {
 		NVT_ERR("Allocate tmp_buf fail!\n");
 		ret = -ENOMEM;
@@ -1922,10 +1819,10 @@ nvt_get_pocket_palm_switch_out:
 
 static ssize_t nvt_pocket_palm_switch_proc_read(struct file *filp, char __user *buf, size_t count, loff_t *f_pos)
 {
-	static int finished = 0;
-	int32_t cnt = 0;
+		int32_t cnt = 0;
 	int32_t len = 0;
-	uint8_t pocket_palm_switch;
+	uint8_t pocket_palm_switch = 0;
+	int32_t sw_ret;
 	char tmp_buf[64];
 
 	NVT_LOG("++\n");
@@ -1935,18 +1832,14 @@ static ssize_t nvt_pocket_palm_switch_proc_read(struct file *filp, char __user *
 	* no more information. Otherwise, processes will
 	* continue to read from us in an endless loop.
 	*/
-	if (finished) {
-		NVT_LOG("read END\n");
-		finished = 0;
+	if (*f_pos > 0)
 		return 0;
-	}
-	finished = 1;
 
 	if (mutex_lock_interruptible(&ts->lock)) {
 		return -ERESTARTSYS;
 	}
 
-	if (!bTouchIsAwake) {
+	if (!bTouchIsAwake || nvt_is_busy_or_blanked()) {
 		mutex_unlock(&ts->lock);
 		return -EBUSY;
 	}
@@ -1955,9 +1848,11 @@ static ssize_t nvt_pocket_palm_switch_proc_read(struct file *filp, char __user *
 	nvt_esd_check_enable(false);
 #endif /* #if NVT_TOUCH_ESD_PROTECT */
 
-	nvt_get_pocket_palm_switch(&pocket_palm_switch);
+	sw_ret = nvt_get_pocket_palm_switch(&pocket_palm_switch);
 
 	mutex_unlock(&ts->lock);
+	if (sw_ret < 0)
+		return sw_ret;
 //2020.01.02 longcheer taocheng edit for enable pocket_proc
 	cnt = snprintf(tmp_buf, sizeof(tmp_buf), "pocket_palm_switch: %d\n", pocket_palm_switch);
 	if (copy_to_user(buf, tmp_buf, min_t(size_t, cnt, count))) {
@@ -1986,7 +1881,7 @@ static ssize_t nvt_pocket_palm_switch_proc_write(struct file *filp,const char __
 	}
 	/*2020.01.02 longcheer taocheng add for enable pocket_palm_proc start*/
 	/*function description*/
-	tmp_buf = kzalloc(count, GFP_KERNEL);
+	tmp_buf = kzalloc(count + 1, GFP_KERNEL);
 	if (!tmp_buf) {
 		NVT_ERR("Allocate tmp_buf fail!\n");
 		ret = -ENOMEM;
@@ -2119,10 +2014,10 @@ nvt_get_charger_switch_out:
 
 static ssize_t nvt_charger_switch_proc_read(struct file *filp, char __user *buf, size_t count, loff_t *f_pos)
 {
-	static int finished = 0;
-	int32_t cnt = 0;
+		int32_t cnt = 0;
 	int32_t len = 0;
-	uint8_t charger_switch;
+	uint8_t charger_switch = 0;
+	int32_t sw_ret;
 	char tmp_buf[64];
 
 	NVT_LOG("++\n");
@@ -2132,18 +2027,14 @@ static ssize_t nvt_charger_switch_proc_read(struct file *filp, char __user *buf,
 	* no more information. Otherwise, processes will
 	* continue to read from us in an endless loop.
 	*/
-	if (finished) {
-		NVT_LOG("read END\n");
-		finished = 0;
+	if (*f_pos > 0)
 		return 0;
-	}
-	finished = 1;
 
 	if (mutex_lock_interruptible(&ts->lock)) {
 		return -ERESTARTSYS;
 	}
 
-	if (!bTouchIsAwake) {
+	if (!bTouchIsAwake || nvt_is_busy_or_blanked()) {
 		mutex_unlock(&ts->lock);
 		return -EBUSY;
 	}
@@ -2152,10 +2043,12 @@ static ssize_t nvt_charger_switch_proc_read(struct file *filp, char __user *buf,
 	nvt_esd_check_enable(false);
 #endif /* #if NVT_TOUCH_ESD_PROTECT */
 
-	nvt_get_charger_switch(&charger_switch);
+	sw_ret = nvt_get_charger_switch(&charger_switch);
 
 	mutex_unlock(&ts->lock);
 
+	if (sw_ret < 0)
+		return sw_ret;
 	cnt = snprintf(tmp_buf, sizeof(tmp_buf), "charger_switch: %d\n", charger_switch);
 	if (copy_to_user(buf, tmp_buf, min_t(size_t, cnt, count))) {
 		NVT_ERR("copy_to_user() error!\n");
@@ -2182,7 +2075,7 @@ static ssize_t nvt_charger_switch_proc_write(struct file *filp,const char __user
 		goto out;
 	}
 
-	tmp_buf = kzalloc(count, GFP_KERNEL);
+	tmp_buf = kzalloc(count + 1, GFP_KERNEL);
 	if (!tmp_buf) {
 		NVT_ERR("Allocate tmp_buf fail!\n");
 		ret = -ENOMEM;

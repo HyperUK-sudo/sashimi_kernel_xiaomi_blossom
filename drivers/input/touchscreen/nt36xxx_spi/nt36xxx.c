@@ -41,45 +41,6 @@
 
 #include "nt36xxx.h"
 
-#define NVT_MTK_SPI_FIFO_LIMIT   32U
-
-struct nvt_latency_stat {
-	u64 min_ns;
-	u64 max_ns;
-	u64 sum_ns;
-	u64 count;
-};
-
-struct nvt_touch_stats {
-	struct nvt_latency_stat spi_fifo;
-	struct nvt_latency_stat spi_dma;
-	struct nvt_latency_stat frame_dt;
-	struct nvt_latency_stat diff_pipe;
-	struct nvt_latency_stat diff_mdata_spi;
-	struct nvt_latency_stat diff_decode;
-	u64 missed_frames;
-	u64 spi_errors;
-	u64 spi_read_retries;
-	u64 irq_frames;
-	u64 held_frames;
-	u64 last_irq_ns;
-};
-
-static DEFINE_SPINLOCK(nvt_stats_lock);
-static struct nvt_touch_stats nvt_stats;
-static unsigned int expected_frame_period_us;
-
-static inline void nvt_latency_update(struct nvt_latency_stat *st, u64 ns)
-{
-	if (!st->count || ns < st->min_ns)
-		st->min_ns = ns;
-	if (!st->count || ns > st->max_ns)
-		st->max_ns = ns;
-	st->sum_ns += ns;
-	st->count++;
-}
-
-
 //#include <linux/spi/spi-geni-qcom.h>
 #if NVT_TOUCH_ESD_PROTECT
 #include <linux/jiffies.h>
@@ -124,7 +85,18 @@ extern touchscreen_usb_plugin_data_t g_touchscreen_usb_pulgin;
 /*2019.12.06 longcheer taocheng add charger mode end*/
 
 struct nvt_ts_data *ts;
-static struct device *spi_geni_master_dev;
+
+extern atomic_t recovery_in_progress;
+static atomic_t nvt_diff_probe_in_progress = ATOMIC_INIT(0);
+
+static inline void nvt_spi_retry_delay(void)
+{
+	if (atomic_read(&recovery_in_progress) ||
+	    atomic_read(&nvt_diff_probe_in_progress))
+		usleep_range(200, 400);
+	else
+		msleep(20);
+}
 
 #if BOOT_UPDATE_FIRMWARE
 static struct workqueue_struct *nvt_fwu_wq;
@@ -232,7 +204,6 @@ static int last_nvt_usb_state = -1;
 
 static void nvt_ts_usb_plugin_work_func(struct work_struct *work)
 {
-	uint8_t buf[8] = {0};
 	int32_t ret = 0;
 	int cur_state = !!g_touchscreen_usb_pulgin.usb_plugged_in;
 
@@ -249,22 +220,11 @@ static void nvt_ts_usb_plugin_work_func(struct work_struct *work)
 		mutex_unlock(&ts->lock);
 		return;
 	}
-	NVT_LOG("usb_plugged_in = %d\n", cur_state);
+	if (READ_ONCE(debug_logs))
+		NVT_LOG("usb_plugged_in = %d\n", cur_state);
 
-	//---set xdata index to EVENT BUF ADDR---
-	ret = nvt_set_page(ts->mmap->EVENT_BUF_ADDR | EVENT_MAP_HOST_CMD);
-	if (ret < 0) {
-		NVT_ERR("Set event buffer index fail!\n");
-		goto exit;
-	}
-
-	buf[0] = EVENT_MAP_HOST_CMD;
-	if (cur_state)
-		buf[1] = 0x53;// power plug ac on
-	else
-		buf[1] = 0x51;// power plug off
-
-	ret = CTP_SPI_WRITE(ts->client, buf, 2);
+	ret = nvt_write_addr(ts->mmap->EVENT_BUF_ADDR | EVENT_MAP_HOST_CMD,
+			     cur_state ? 0x53 : 0x51);
 	if (ret < 0) {
 		NVT_ERR("Write pwr plug switch command fail!\n");
 		goto exit;
@@ -285,24 +245,89 @@ Description:
 return:
 	n.a.
 *******************************************************/
-static void nvt_irq_enable(bool enable)
+static DEFINE_MUTEX(nvt_irq_mutex);
+static DEFINE_SPINLOCK(nvt_irq_lock);
+
+static ktime_t nvt_irq_off_ts;
+static s64 nvt_last_irq_off_us;
+static s64 nvt_last_irq_on_us;
+static s64 nvt_last_irq_blind_us;
+
+static void __nvt_irq_enable(bool enable)
 {
 	struct irq_desc *desc;
+	unsigned long flags;
+	bool do_op = false;
+	ktime_t t0 = 0;
+	s64 op_us = 0;
+	s64 blind_us = 0;
 
-	if (enable) {
-		if (!ts->irq_enabled) {
+	spin_lock_irqsave(&nvt_irq_lock, flags);
+	if (enable && !ts->irq_enabled) {
+		ts->irq_enabled = true;
+		do_op = true;
+	} else if (!enable && ts->irq_enabled) {
+		ts->irq_enabled = false;
+		nvt_irq_off_ts = ktime_get();
+		do_op = true;
+	}
+	spin_unlock_irqrestore(&nvt_irq_lock, flags);
+
+	if (do_op) {
+		if (READ_ONCE(debug_logs))
+			t0 = ktime_get();
+		if (enable) {
 			enable_irq(ts->client->irq);
-			ts->irq_enabled = true;
-		}
-	} else {
-		if (ts->irq_enabled) {
+			if (READ_ONCE(debug_logs)) {
+				ktime_t now = ktime_get();
+				op_us = ktime_us_delta(now, t0);
+				blind_us = ktime_us_delta(now, nvt_irq_off_ts);
+				WRITE_ONCE(nvt_last_irq_on_us, op_us);
+				WRITE_ONCE(nvt_last_irq_blind_us, blind_us);
+			}
+		} else {
 			disable_irq(ts->client->irq);
-			ts->irq_enabled = false;
+			if (READ_ONCE(debug_logs)) {
+				op_us = ktime_us_delta(ktime_get(), t0);
+				WRITE_ONCE(nvt_last_irq_off_us, op_us);
+			}
 		}
 	}
+	if (do_op && READ_ONCE(debug_logs)) {
+		desc = irq_to_desc(ts->client->irq);
+		NVT_LOG("enable=%d, desc->depth=%d\n", enable, desc ? desc->depth : -1);
+	}
+}
 
-	desc = irq_to_desc(ts->client->irq);
-	NVT_LOG("enable=%d, desc->depth=%d\n", enable, desc->depth);
+/* Serialize shadow IRQ state with the actual IRQ depth transition. */
+static void nvt_irq_enable(bool enable)
+{
+	mutex_lock(&nvt_irq_mutex);
+	__nvt_irq_enable(enable);
+	mutex_unlock(&nvt_irq_mutex);
+}
+
+/* Snapshot and disable atomically with respect to other IRQ state changes. */
+static bool nvt_irq_disable_for_recovery(void)
+{
+	bool was_enabled;
+
+	mutex_lock(&nvt_irq_mutex);
+	was_enabled = READ_ONCE(ts->irq_enabled);
+	if (was_enabled)
+		__nvt_irq_enable(false);
+	mutex_unlock(&nvt_irq_mutex);
+
+	return was_enabled;
+}
+
+/* Avoid re-enabling IRQ after a concurrent suspend. */
+static void nvt_irq_enable_if_awake(void)
+{
+	mutex_lock(&nvt_irq_mutex);
+	if (READ_ONCE(bTouchIsAwake))
+		__nvt_irq_enable(true);
+	mutex_unlock(&nvt_irq_mutex);
 }
 
 /*******************************************************
@@ -362,13 +387,7 @@ int32_t CTP_SPI_READ(struct spi_device *client, uint8_t *buf, uint16_t len)
 		ret = spi_read_write(client, buf, len, NVTREAD);
 		if (ret == 0) break;
 		retries++;
-		{
-			unsigned long flags;
-			spin_lock_irqsave(&nvt_stats_lock, flags);
-			nvt_stats.spi_read_retries++;
-			spin_unlock_irqrestore(&nvt_stats_lock, flags);
-		}
-		msleep(20);
+		nvt_spi_retry_delay();
 		NVT_ERR("error, retry=%d\n", retries);
 	}
 
@@ -397,25 +416,7 @@ static int32_t nvt_ts_read_touch_packet(struct spi_device *client, uint8_t *buf,
 	buf[0] = SPI_READ_MASK(buf[0]);
 
 	for (retry = 0; retry < 2; retry++) {
-		u64 start_ns = ktime_get_ns();
-		u64 elapsed_ns;
-		unsigned long flags;
-		bool dma_path;
-
 		ret = spi_read_write(client, buf, len, NVTREAD);
-		elapsed_ns = ktime_get_ns() - start_ns;
-		dma_path = (((u32)len + DUMMY_BYTES) > NVT_MTK_SPI_FIFO_LIMIT) &&
-			   !((unsigned long)ts->xbuf & 3UL) &&
-			   !((unsigned long)ts->rbuf & 3UL);
-
-		spin_lock_irqsave(&nvt_stats_lock, flags);
-		if (dma_path)
-			nvt_latency_update(&nvt_stats.spi_dma, elapsed_ns);
-		else
-			nvt_latency_update(&nvt_stats.spi_fifo, elapsed_ns);
-		if (ret < 0)
-			nvt_stats.spi_errors++;
-		spin_unlock_irqrestore(&nvt_stats_lock, flags);
 
 		if (ret == 0) {
 			memcpy(buf + 1, ts->rbuf + 2, len - 1);
@@ -433,6 +434,182 @@ static int32_t nvt_ts_read_touch_packet(struct spi_device *client, uint8_t *buf,
 	}
 
 	return 0;
+}
+
+int32_t nvt_spi_read_xdata(uint8_t offset, uint8_t *dst, uint16_t payload_len)
+{
+	struct spi_message m;
+	struct spi_transfer t = {
+		.tx_buf = ts->xbuf,
+		.rx_buf = ts->rbuf,
+		.len = payload_len + 1 + DUMMY_BYTES,
+	};
+	int32_t ret = -1, retries = 0;
+
+	if (unlikely(!dst || payload_len == 0 ||
+		     (size_t)payload_len + 1 + DUMMY_BYTES > sizeof(ts->rbuf)))
+		return -EINVAL;
+	spi_message_init(&m);
+	spi_message_add_tail(&t, &m);
+	mutex_lock(&ts->xbuf_lock);
+	ts->xbuf[0] = SPI_READ_MASK(offset);
+	ts->xbuf[1] = 0;
+	while (retries < 2) {
+		ret = spi_sync(ts->client, &m);
+		if (ret == 0) {
+			memcpy(dst, ts->rbuf + 2, payload_len);
+			break;
+		}
+		if (++retries < 2)
+			usleep_range(200, 400);
+	}
+	mutex_unlock(&ts->xbuf_lock);
+	return ret;
+}
+
+
+int32_t nvt_spi_read_xdata_page(uint32_t addr, uint8_t *dst, uint16_t payload_len)
+{
+	struct spi_message m;
+	struct spi_transfer t[2];
+	int32_t ret = -1, retries = 0;
+
+	if (unlikely(!dst || payload_len == 0 ||
+		     (size_t)payload_len + 1 + DUMMY_BYTES > sizeof(ts->rbuf)))
+		return -EINVAL;
+
+	memset(t, 0, sizeof(t));
+	mutex_lock(&ts->xbuf_lock);
+	ts->xbuf[0] = SPI_WRITE_MASK(0xFF);
+	ts->xbuf[1] = (addr >> 15) & 0xFF;
+	ts->xbuf[2] = (addr >> 7) & 0xFF;
+	ts->xbuf[4] = SPI_READ_MASK((uint8_t)(addr & 0x7F));
+	ts->xbuf[5] = 0;
+
+	t[0].tx_buf = &ts->xbuf[0];
+	t[0].len = 3;
+	t[0].cs_change = 1;
+	t[1].tx_buf = &ts->xbuf[4];
+	t[1].rx_buf = &ts->rbuf[0];
+	t[1].len = payload_len + 1 + DUMMY_BYTES;
+
+	spi_message_init(&m);
+	spi_message_add_tail(&t[0], &m);
+	spi_message_add_tail(&t[1], &m);
+
+	while (retries < 2) {
+		ret = spi_sync(ts->client, &m);
+		if (ret == 0) {
+			memcpy(dst, ts->rbuf + 2, payload_len);
+			break;
+		}
+		if (++retries < 2)
+			usleep_range(200, 400);
+	}
+	mutex_unlock(&ts->xbuf_lock);
+	return ret;
+}
+
+int32_t nvt_write_addr_pair(uint32_t addr1, uint8_t data1,
+			    uint32_t addr2, uint8_t data2)
+{
+	struct spi_message m;
+	struct spi_transfer t[4];
+	int32_t ret = -1, retries = 0;
+
+	memset(t, 0, sizeof(t));
+	mutex_lock(&ts->xbuf_lock);
+	ts->xbuf[0] = SPI_WRITE_MASK(0xFF);
+	ts->xbuf[1] = (addr1 >> 15) & 0xFF;
+	ts->xbuf[2] = (addr1 >> 7) & 0xFF;
+	ts->xbuf[4] = SPI_WRITE_MASK(addr1 & 0x7F);
+	ts->xbuf[5] = data1;
+	ts->xbuf[8] = SPI_WRITE_MASK(0xFF);
+	ts->xbuf[9] = (addr2 >> 15) & 0xFF;
+	ts->xbuf[10] = (addr2 >> 7) & 0xFF;
+	ts->xbuf[12] = SPI_WRITE_MASK(addr2 & 0x7F);
+	ts->xbuf[13] = data2;
+
+	t[0].tx_buf = &ts->xbuf[0];
+	t[0].len = 3;
+	t[0].cs_change = 1;
+	t[1].tx_buf = &ts->xbuf[4];
+	t[1].len = 2;
+	t[1].cs_change = 1;
+	t[2].tx_buf = &ts->xbuf[8];
+	t[2].len = 3;
+	t[2].cs_change = 1;
+	t[3].tx_buf = &ts->xbuf[12];
+	t[3].len = 2;
+
+	spi_message_init(&m);
+	spi_message_add_tail(&t[0], &m);
+	spi_message_add_tail(&t[1], &m);
+	spi_message_add_tail(&t[2], &m);
+	spi_message_add_tail(&t[3], &m);
+
+	while (retries < 5) {
+		ret = spi_sync(ts->client, &m);
+		if (ret == 0)
+			break;
+		retries++;
+		nvt_spi_retry_delay();
+	}
+	mutex_unlock(&ts->xbuf_lock);
+	if (ret)
+		NVT_ERR("write pair 0x%06X/0x%06X failed, ret = %d\n",
+			addr1, addr2, ret);
+	return ret;
+}
+
+int32_t nvt_spi_write_sram_page(uint32_t sram_addr, const uint8_t *data, uint32_t len, u32 speed_hz)
+{
+	struct spi_message m;
+	struct spi_transfer t[3];
+	int32_t ret = -1, retries = 0;
+
+	if (unlikely(!data || len == 0 || len + 1 > NVT_TRANSFER_LEN + 1))
+		return -EINVAL;
+
+	memset(t, 0, sizeof(t));
+	mutex_lock(&ts->xbuf_lock);
+	ts->xbuf[0] = SPI_WRITE_MASK(0xFF);
+	ts->xbuf[1] = (sram_addr >> 15) & 0xFF;
+	ts->xbuf[2] = (sram_addr >> 7) & 0xFF;
+	ts->xbuf[4] = SPI_WRITE_MASK((uint8_t)(sram_addr & 0x7F));
+
+	t[0].tx_buf = &ts->xbuf[0];
+	t[0].len = 3;
+	t[0].speed_hz = speed_hz;
+	t[0].cs_change = 1;
+
+	t[1].tx_buf = &ts->xbuf[4];
+	t[1].len = 1;
+	t[1].speed_hz = speed_hz;
+
+	t[2].tx_buf = data;
+	t[2].len = len;
+	t[2].speed_hz = speed_hz;
+
+	spi_message_init(&m);
+	spi_message_add_tail(&t[0], &m);
+	spi_message_add_tail(&t[1], &m);
+	spi_message_add_tail(&t[2], &m);
+
+	while (retries < 5) {
+		ret = spi_sync(ts->client, &m);
+		if (ret == 0)
+			break;
+		retries++;
+		nvt_spi_retry_delay();
+	}
+	mutex_unlock(&ts->xbuf_lock);
+	return ret;
+}
+
+int32_t nvt_spi_write_sram(uint8_t offset, const uint8_t *data, uint32_t len, u32 speed_hz)
+{
+	return nvt_spi_write_sram_page(offset, data, len, speed_hz);
 }
 
 /*******************************************************
@@ -458,7 +635,7 @@ int32_t CTP_SPI_WRITE(struct spi_device *client, uint8_t *buf, uint32_t len)
 		ret = spi_read_write(client, buf, len, NVTWRITE);
 		if (ret == 0)	break;
 		retries++;
-		msleep(20);
+		nvt_spi_retry_delay();
 		NVT_ERR("error, retry=%d\n", retries);
 	}
 
@@ -499,28 +676,38 @@ return:
 *******************************************************/
 int32_t nvt_write_addr(uint32_t addr, uint8_t data)
 {
-	int32_t ret = 0;
-	uint8_t buf[4] = {0};
+	struct spi_message m;
+	struct spi_transfer t[2];
+	int32_t ret = -1, retries = 0;
 
-	//---set xdata index---
-	buf[0] = 0xFF;	//set index/page/addr command
-	buf[1] = (addr >> 15) & 0xFF;
-	buf[2] = (addr >> 7) & 0xFF;
-	ret = CTP_SPI_WRITE(ts->client, buf, 3);
-	if (ret) {
-		NVT_ERR("set page 0x%06X failed, ret = %d\n", addr, ret);
-		return ret;
+	memset(t, 0, sizeof(t));
+	mutex_lock(&ts->xbuf_lock);
+	ts->xbuf[0] = SPI_WRITE_MASK(0xFF);
+	ts->xbuf[1] = (addr >> 15) & 0xFF;
+	ts->xbuf[2] = (addr >> 7) & 0xFF;
+	ts->xbuf[4] = SPI_WRITE_MASK(addr & 0x7F);
+	ts->xbuf[5] = data;
+
+	t[0].tx_buf = &ts->xbuf[0];
+	t[0].len = 3;
+	t[0].cs_change = 1;
+	t[1].tx_buf = &ts->xbuf[4];
+	t[1].len = 2;
+
+	spi_message_init(&m);
+	spi_message_add_tail(&t[0], &m);
+	spi_message_add_tail(&t[1], &m);
+
+	while (retries < 5) {
+		ret = spi_sync(ts->client, &m);
+		if (ret == 0)
+			break;
+		retries++;
+		nvt_spi_retry_delay();
 	}
-
-	//---write data to index---
-	buf[0] = addr & (0x7F);
-	buf[1] = data;
-	ret = CTP_SPI_WRITE(ts->client, buf, 2);
-	if (ret) {
+	mutex_unlock(&ts->xbuf_lock);
+	if (ret)
 		NVT_ERR("write data to 0x%06X failed, ret = %d\n", addr, ret);
-		return ret;
-	}
-
 	return ret;
 }
 
@@ -529,24 +716,26 @@ Description:
 	Novatek touchscreen enable hw bld crc function.
 
 return:
-	N/A.
+	0 on success; negative errno on SPI failure.
 *******************************************************/
-void nvt_bld_crc_enable(void)
+int32_t nvt_bld_crc_enable(void)
 {
 	uint8_t buf[2] = {0};
+	int32_t ret;
 
-	//---set xdata index to BLD_CRC_EN_ADDR---
-	nvt_set_page(ts->mmap->BLD_CRC_EN_ADDR);
+	ret = nvt_set_page(ts->mmap->BLD_CRC_EN_ADDR);
+	if (ret < 0)
+		return ret;
 
-	//---read data from index---
-	buf[0] = ts->mmap->BLD_CRC_EN_ADDR & (0x7F);
+	buf[0] = ts->mmap->BLD_CRC_EN_ADDR & 0x7F;
 	buf[1] = 0xFF;
-	CTP_SPI_READ(ts->client, buf, 2);
+	ret = CTP_SPI_READ(ts->client, buf, 2);
+	if (ret < 0)
+		return ret;
 
-	//---write data to index---
-	buf[0] = ts->mmap->BLD_CRC_EN_ADDR & (0x7F);
-	buf[1] = buf[1] | (0x01 << 7);
-	CTP_SPI_WRITE(ts->client, buf, 2);
+	buf[0] = ts->mmap->BLD_CRC_EN_ADDR & 0x7F;
+	buf[1] |= 0x80;
+	return CTP_SPI_WRITE(ts->client, buf, 2);
 }
 
 /*******************************************************
@@ -554,24 +743,26 @@ Description:
 	Novatek touchscreen clear status & enable fw crc function.
 
 return:
-	N/A.
+	0 on success; negative errno on SPI failure.
 *******************************************************/
-void nvt_fw_crc_enable(void)
+int32_t nvt_fw_crc_enable(void)
 {
 	uint8_t buf[2] = {0};
+	int32_t ret;
 
-	//---set xdata index to EVENT BUF ADDR---
-	nvt_set_page(ts->mmap->EVENT_BUF_ADDR);
+	ret = nvt_set_page(ts->mmap->EVENT_BUF_ADDR);
+	if (ret < 0)
+		return ret;
 
-	//---clear fw reset status---
-	buf[0] = EVENT_MAP_RESET_COMPLETE & (0x7F);
+	buf[0] = EVENT_MAP_RESET_COMPLETE & 0x7F;
 	buf[1] = 0x00;
-	CTP_SPI_WRITE(ts->client, buf, 2);
+	ret = CTP_SPI_WRITE(ts->client, buf, 2);
+	if (ret < 0)
+		return ret;
 
-	//---enable fw crc---
-	buf[0] = EVENT_MAP_HOST_CMD & (0x7F);
-	buf[1] = 0xAE;	//enable fw crc command
-	CTP_SPI_WRITE(ts->client, buf, 2);
+	buf[0] = EVENT_MAP_HOST_CMD & 0x7F;
+	buf[1] = 0xAE;
+	return CTP_SPI_WRITE(ts->client, buf, 2);
 }
 
 /*******************************************************
@@ -579,22 +770,26 @@ Description:
 	Novatek touchscreen set boot ready function.
 
 return:
-	N/A.
+	0 on success; negative errno on SPI failure.
 *******************************************************/
-void nvt_boot_ready(void)
+int32_t nvt_boot_ready(void)
 {
-	//---write BOOT_RDY status cmds---
-	nvt_write_addr(ts->mmap->BOOT_RDY_ADDR, 1);
+	int32_t ret;
 
-	mdelay(5);
+	ret = nvt_write_addr(ts->mmap->BOOT_RDY_ADDR, 1);
+	if (ret < 0)
+		return ret;
+
+	udelay(120);
 
 	if (!ts->hw_crc) {
-		//---write BOOT_RDY status cmds---
-		nvt_write_addr(ts->mmap->BOOT_RDY_ADDR, 0);
-
-		//---write POR_CD cmds---
-		nvt_write_addr(ts->mmap->POR_CD_ADDR, 0xA0);
+		ret = nvt_write_addr_pair(ts->mmap->BOOT_RDY_ADDR, 0,
+					  ts->mmap->POR_CD_ADDR, 0xA0);
+		if (ret < 0)
+			return ret;
 	}
+
+	return 0;
 }
 
 /*******************************************************
@@ -652,17 +847,23 @@ Description:
 return:
 	n.a.
 *******************************************************/
-void nvt_bootloader_reset(void)
+int32_t nvt_bootloader_reset(void)
 {
-	//---reset cmds to SWRST_N8_ADDR---
-	nvt_write_addr(SWRST_N8_ADDR, 0x69);
+	int32_t ret;
 
-	mdelay(5);	//wait tBRST2FR after Bootload RST
+	ret = nvt_write_addr(SWRST_N8_ADDR, 0x69);
+	if (ret < 0)
+		return ret;
+
+	usleep_range(150, 200);
 
 	if (SPI_RD_FAST_ADDR) {
-		/* disable SPI_RD_FAST */
-		nvt_write_addr(SPI_RD_FAST_ADDR, 0x00);
+		ret = nvt_write_addr(SPI_RD_FAST_ADDR, 0x00);
+		if (ret < 0)
+			return ret;
 	}
+
+	return 0;
 }
 
 /*******************************************************
@@ -708,53 +909,75 @@ int32_t nvt_clear_fw_status(void)
 	return 0;
 }
 
-static int32_t nvt_check_fw_status_common(bool abort_on_touch)
+static int nvt_last_adc_n;
+static s64 nvt_last_adc_spi_us;
+static s64 nvt_last_adc_wait_us;
+
+static int32_t __nvt_check_fw_status_poll(int32_t retry,
+					  unsigned int first_min,
+					  unsigned int first_max,
+					  unsigned int poll_min,
+					  unsigned int poll_max)
 {
 	uint8_t buf[8] = {0};
 	int32_t i = 0, ret = 0;
-	const int32_t retry = 500;
-
-	if (!abort_on_touch) {
-		ret = nvt_set_page(ts->mmap->EVENT_BUF_ADDR | EVENT_MAP_HANDSHAKING_or_SUB_CMD_BYTE);
-		if (ret < 0)
-			return ret;
-	} else {
-		usleep_range(2000, 2400);
-	}
+	bool log_adc = unlikely(READ_ONCE(debug_logs));
+	s64 spi_us = 0, wait_us = 0;
 
 	for (i = 0; i < retry; i++) {
-		if (abort_on_touch && unlikely(nvt_diff_touch_preempted()))
-			return -EINTR;
-
+		ktime_t ts0 = log_adc ? ktime_get() : 0;
 		buf[0] = EVENT_MAP_HANDSHAKING_or_SUB_CMD_BYTE;
 		buf[1] = 0x00;
 		ret = CTP_SPI_READ(ts->client, buf, 2);
+		if (log_adc)
+			spi_us += ktime_us_delta(ktime_get(), ts0);
 		if (ret < 0)
 			return ret;
 
-		if ((buf[1] & 0xF0) == 0xA0)
-			return 0;
+		if ((buf[1] & 0xF0) == 0xA0) {
+			if (log_adc) {
+				WRITE_ONCE(nvt_last_adc_n, i + 1);
+				WRITE_ONCE(nvt_last_adc_spi_us, spi_us);
+				WRITE_ONCE(nvt_last_adc_wait_us, wait_us);
+			}
+			return (buf[1] & 0x01);
+		}
 
-		if (abort_on_touch)
-			udelay(80);
-		else if (i < 12)
-			udelay(100);
+		if (log_adc)
+			ts0 = ktime_get();
+		if (i == 0)
+			usleep_range(first_min, first_max);
 		else
-			usleep_range(250, 400);
+			usleep_range(poll_min, poll_max);
+		if (log_adc)
+			wait_us += ktime_us_delta(ktime_get(), ts0);
 	}
 
 	NVT_ERR("failed, i=%d, buf[1]=0x%02X\n", i, buf[1]);
 	return -ETIMEDOUT;
 }
 
-int32_t nvt_check_fw_status(void)
+/* Keep the legacy timeout for general callers; DIFF probes must not stall IRQ. */
+int32_t nvt_check_fw_status_nopage(void)
 {
-	return nvt_check_fw_status_common(false);
+	return __nvt_check_fw_status_poll(500, 5800, 6200, 300, 350);
 }
 
-static int32_t nvt_check_fw_status_diff(void)
+static int32_t nvt_check_fw_status_nopage_fast(void)
 {
-	return nvt_check_fw_status_common(true);
+	return __nvt_check_fw_status_poll(100, 7800, 8000, 450, 550);
+}
+
+int32_t nvt_check_fw_status(void)
+{
+	int32_t ret = nvt_set_page(ts->mmap->EVENT_BUF_ADDR | EVENT_MAP_HANDSHAKING_or_SUB_CMD_BYTE);
+
+	if (ret < 0)
+		return ret;
+	{
+		int32_t st = nvt_check_fw_status_nopage();
+		return (st < 0) ? st : 0;
+	}
 }
 
 int32_t nvt_check_fw_reset_state(RST_COMPLETE_STATE check_reset_state)
@@ -762,20 +985,18 @@ int32_t nvt_check_fw_reset_state(RST_COMPLETE_STATE check_reset_state)
 	uint8_t buf[8] = {0};
 	int32_t ret = 0;
 	int32_t retry = 0;
-	int32_t retry_max = (check_reset_state == RESET_STATE_INIT) ? 50 : 250;
-
-	//---set xdata index to EVENT BUF ADDR---
-	ret = nvt_set_page(ts->mmap->EVENT_BUF_ADDR | EVENT_MAP_RESET_COMPLETE);
-	if (ret < 0) {
-		NVT_ERR("set reset-state page failed, ret=%d\n", ret);
-		return ret;
-	}
+	int32_t retry_max = (check_reset_state == RESET_STATE_INIT) ? 200 : 1000;
 
 	while (1) {
-		//---read reset state---
-		buf[0] = EVENT_MAP_RESET_COMPLETE;
-		buf[1] = 0x00;
-		ret = CTP_SPI_READ(ts->client, buf, 6);
+		if (retry == 0) {
+			ret = nvt_spi_read_xdata_page(
+				ts->mmap->EVENT_BUF_ADDR | EVENT_MAP_RESET_COMPLETE,
+				buf + 1, 5);
+		} else {
+			buf[0] = EVENT_MAP_RESET_COMPLETE;
+			buf[1] = 0x00;
+			ret = CTP_SPI_READ(ts->client, buf, 6);
+		}
 		if (ret < 0) {
 			NVT_ERR("read reset state failed, ret=%d\n", ret);
 			return ret;
@@ -787,14 +1008,14 @@ int32_t nvt_check_fw_reset_state(RST_COMPLETE_STATE check_reset_state)
 		}
 
 		retry++;
-		if(unlikely(retry > retry_max)) {
+		if (unlikely(retry > retry_max)) {
 			NVT_ERR("error, retry=%d, buf[1]=0x%02X, 0x%02X, 0x%02X, 0x%02X, 0x%02X\n",
 				retry, buf[1], buf[2], buf[3], buf[4], buf[5]);
 			ret = -1;
 			break;
 		}
 
-		usleep_range(1500, 2000);
+		usleep_range(100, 130);
 	}
 
 	return ret;
@@ -832,7 +1053,7 @@ int32_t nvt_read_pid(void)
 
 	ts->nvt_pid = (buf[2] << 8) + buf[1];
 
-	//---set xdata index to EVENT BUF ADDR---
+	/* Restore the default event-buffer page after reading the PID. */
 	ret = nvt_set_page(ts->mmap->EVENT_BUF_ADDR);
 	if (ret < 0) {
 		NVT_ERR("restore event-buffer page failed, ret=%d\n", ret);
@@ -965,6 +1186,7 @@ static ssize_t nvt_flash_read(struct file *file, char __user *buff, size_t count
 	int32_t retries = 0;
 	int8_t spi_wr = 0;
 	uint8_t *buf;
+	bool locked = false;
 
 	if ((count > NVT_TRANSFER_LEN + 3) || (count < 3)) {
 		NVT_ERR("invalid transfer len!\n");
@@ -1004,8 +1226,17 @@ static ssize_t nvt_flash_read(struct file *file, char __user *buff, size_t count
 #endif /* #if NVT_TOUCH_ESD_PROTECT */
 
 	spi_wr = str[0] >> 7;
-	memcpy(buf, str+2, ((str[0] & 0x7F) << 8) | str[1]);
+	{
+		uint16_t xfer_len = ((str[0] & 0x7F) << 8) | str[1];
+		if (xfer_len == 0 || (size_t)xfer_len + 2 > count) {
+			ret = -EINVAL;
+			goto out;
+		}
+		memcpy(buf, str + 2, xfer_len);
+	}
 
+	mutex_lock(&ts->lock);
+	locked = true;
 	if (spi_wr == NVTWRITE) {	//SPI write
 		while (retries < 20) {
 			ret = CTP_SPI_WRITE(ts->client, buf, ((str[0] & 0x7F) << 8) | str[1]);
@@ -1023,6 +1254,10 @@ static ssize_t nvt_flash_read(struct file *file, char __user *buff, size_t count
 			goto out;
 		}
 	} else if (spi_wr == NVTREAD) {	//SPI read
+		if ((size_t)(((str[0] & 0x7F) << 8) | str[1]) + DUMMY_BYTES > sizeof(ts->rbuf)) {
+			ret = -EINVAL;
+			goto out;
+		}
 		while (retries < 20) {
 			ret = CTP_SPI_READ(ts->client, buf, ((str[0] & 0x7F) << 8) | str[1]);
 			if (!ret)
@@ -1033,7 +1268,11 @@ static ssize_t nvt_flash_read(struct file *file, char __user *buff, size_t count
 			retries++;
 		}
 
+	mutex_unlock(&ts->lock);
+	locked = false;
+	if (retries < 20) {
 		memcpy(str+2, buf, ((str[0] & 0x7F) << 8) | str[1]);
+	}
 		// copy buff to user if spi transfer
 		if (retries < 20) {
 			if (copy_to_user(buff, str, count)) {
@@ -1054,6 +1293,8 @@ static ssize_t nvt_flash_read(struct file *file, char __user *buff, size_t count
 	}
 
 out:
+	if (locked)
+		mutex_unlock(&ts->lock);
 	kfree(str);
     kfree(buf);
 kzalloc_failed:
@@ -1368,93 +1609,47 @@ static void nvt_gpio_deconfig(struct nvt_ts_data *ts)
 }
 
 #if NVT_TOUCH_WDT_RECOVERY
-static struct work_struct nvt_wdt_recovery_work;
+static struct delayed_work nvt_wdt_recovery_work;
 static struct workqueue_struct *nvt_wdt_recovery_wq;
 static atomic_t wdt_recovery_pending = ATOMIC_INIT(0);
-static unsigned long last_wdt_recovery_jiffies;
+static unsigned int wdt_recovery_retry_count;
+
+static bool nvt_queue_wdt_recovery(void)
+{
+	struct workqueue_struct *wq = READ_ONCE(nvt_wdt_recovery_wq);
+
+	if (!wq || wq != READ_ONCE(nvt_wdt_recovery_wq))
+		return false;
+	if (atomic_cmpxchg(&wdt_recovery_pending, 0, 1))
+		return false;
+
+	mod_delayed_work(wq, &nvt_wdt_recovery_work, 0);
+	return true;
+}
 #endif
 static atomic_t active_fingers = ATOMIC_INIT(0);
-static uint8_t diff_drift_streak = 0;
 #if NVT_TOUCH_DIFF_CHECK
 static struct delayed_work nvt_diff_check_work;
 static struct workqueue_struct *nvt_diff_check_wq;
 
 static bool drift_monitor_enable = true;
-static bool debug_logs = false;
+static atomic_t nvt_fb_is_blanked = ATOMIC_INIT(0);
+bool debug_logs = false;
 static unsigned int delay_after_touch_ms = 800;
-static unsigned int idle_interval_ms = 4000;
+static unsigned int idle_interval_ms = 2000;
 
-static int high_avg_limit = 45;
+static int high_avg_limit = 50;
 static int low_avg_limit = -12;
-static int high_cell_limit = 45;
+static int high_cell_limit = 50;
 static int high_area_percent = 65;
 static int low_cell_limit = -12;
 static int low_area_percent = 45;
+static int high_peak_limit = 0;
+static unsigned int peak_min_cells = 2;
+static unsigned int peak_confirm_count = 1;
 
 static struct kobject *nvt_dm_mod_kobj;
 static struct kobject *nvt_dm_params_kobj;
-static struct kobject *nvt_dm_test_kobj;
-
-static bool fifo_fast_read = false;
-static bool game_mode_boost = false;
-
-static void nvt_apply_game_mode_boost(bool enable)
-{
-	uint8_t buf[4] = {0};
-	int32_t ret;
-
-	if (!bTouchIsAwake)
-		return;
-
-	ret = nvt_set_page(ts->mmap->EVENT_BUF_ADDR | EVENT_MAP_HOST_CMD);
-	if (ret < 0)
-		return;
-
-	/* 0x71: hardware sensitivity level (2 = max, 0 = default) */
-	buf[0] = EVENT_MAP_HOST_CMD;
-	buf[1] = 0x71;
-	buf[2] = enable ? 2 : 0;
-	CTP_SPI_WRITE(ts->client, buf, 3);
-
-	NVT_LOG("nvt_test_functions: game_mode_boost=%d applied\n", enable ? 1 : 0);
-}
-
-static ssize_t fifo_fast_read_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
-{
-	return scnprintf(buf, PAGE_SIZE, "%d\n", READ_ONCE(fifo_fast_read) ? 1 : 0);
-}
-
-static ssize_t fifo_fast_read_store(struct kobject *kobj, struct kobj_attribute *attr, const char *buf, size_t count)
-{
-	bool val;
-	int ret = kstrtobool(buf, &val);
-	if (ret)
-		return ret;
-	WRITE_ONCE(fifo_fast_read, val);
-	NVT_LOG("nvt_test_functions: fifo_fast_read=%d\n", val ? 1 : 0);
-	return count;
-}
-
-static ssize_t game_mode_boost_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
-{
-	return scnprintf(buf, PAGE_SIZE, "%d\n", READ_ONCE(game_mode_boost) ? 1 : 0);
-}
-
-static ssize_t game_mode_boost_store(struct kobject *kobj, struct kobj_attribute *attr, const char *buf, size_t count)
-{
-	bool val;
-	int ret = kstrtobool(buf, &val);
-	if (ret)
-		return ret;
-	WRITE_ONCE(game_mode_boost, val);
-	if (bTouchIsAwake && ts) {
-		mutex_lock(&ts->lock);
-		nvt_apply_game_mode_boost(val);
-		mutex_unlock(&ts->lock);
-	}
-	return count;
-}
-
 static ssize_t drift_monitor_enable_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
 {
 	return scnprintf(buf, PAGE_SIZE, "%d\n", READ_ONCE(drift_monitor_enable) ? 1 : 0);
@@ -1466,13 +1661,16 @@ static ssize_t drift_monitor_enable_store(struct kobject *kobj, struct kobj_attr
 	int ret = kstrtobool(buf, &val);
 	if (ret)
 		return ret;
+	if (val && !nvt_diff_check_wq)
+		return -ENODEV;
 
 	WRITE_ONCE(drift_monitor_enable, val);
 	if (val) {
-		diff_drift_streak = 0;
-		if (bTouchIsAwake && nvt_diff_check_wq)
+		if (bTouchIsAwake && !atomic_read(&nvt_fb_is_blanked) &&
+		    !(ts && ts->dev_pm_suspend) && nvt_diff_check_wq &&
+		    atomic_read(&active_fingers) == 0)
 			mod_delayed_work(nvt_diff_check_wq, &nvt_diff_check_work,
-					 msecs_to_jiffies(clamp_t(unsigned int, READ_ONCE(delay_after_touch_ms), 50U, 10000U)));
+					 msecs_to_jiffies(clamp_t(unsigned int, READ_ONCE(idle_interval_ms), 500U, 60000U)));
 		if (READ_ONCE(debug_logs))
 			NVT_LOG("nvt_drift_monitor: enabled via sysfs\n");
 	} else {
@@ -1496,8 +1694,6 @@ static ssize_t debug_logs_store(struct kobject *kobj, struct kobj_attribute *att
 	if (ret)
 		return ret;
 	WRITE_ONCE(debug_logs, val);
-	if (val && bTouchIsAwake && READ_ONCE(drift_monitor_enable) && nvt_diff_check_wq)
-		mod_delayed_work(nvt_diff_check_wq, &nvt_diff_check_work, msecs_to_jiffies(100));
 	return count;
 }
 
@@ -1529,120 +1725,97 @@ NVT_INT_ATTR(high_area_percent, high_area_percent, 1, 100);
 NVT_INT_ATTR(low_avg_limit, low_avg_limit, -2000, -1);
 NVT_INT_ATTR(low_cell_limit, low_cell_limit, -2000, -1);
 NVT_INT_ATTR(low_area_percent, low_area_percent, 1, 100);
+NVT_INT_ATTR(high_peak_limit, high_peak_limit, 0, 4000);
+NVT_UINT_ATTR(peak_min_cells, peak_min_cells, 1U, 576U);
+NVT_UINT_ATTR(peak_confirm_count, peak_confirm_count, 1U, 20U);
 
-static struct kobj_attribute nvt_attr_fifo_fast_read =
-	__ATTR(fifo_fast_read, 0644, fifo_fast_read_show, fifo_fast_read_store);
-static struct kobj_attribute nvt_attr_game_mode_boost =
-	__ATTR(game_mode_boost, 0644, game_mode_boost_show, game_mode_boost_store);
+static DEFINE_SPINLOCK(nvt_drift_log_lock);
+static char nvt_drift_log_buf[PAGE_SIZE];
+static size_t nvt_drift_log_len;
 
-static ssize_t touch_stats_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
+static void nvt_drift_log_append(const char *fmt, ...)
 {
-	struct nvt_touch_stats snap;
+	char line[384];
+	va_list args;
 	unsigned long flags;
-	u64 fifo_avg = 0, dma_avg = 0, dt_avg = 0;
-	u64 d_pipe_avg = 0, d_spi_avg = 0, d_dec_avg = 0;
-	bool dma_aligned = ts && !((unsigned long)ts->xbuf & 3UL) && !((unsigned long)ts->rbuf & 3UL);
+	u64 ts_ns = ktime_get_boottime_ns();
+	unsigned long rem_nsec = do_div(ts_ns, 1000000000ULL);
+	int pfx_len, msg_len, tot_len;
 
-	spin_lock_irqsave(&nvt_stats_lock, flags);
-	snap = nvt_stats;
-	spin_unlock_irqrestore(&nvt_stats_lock, flags);
+	pfx_len = scnprintf(line, sizeof(line), "[%5lu.%06lu] ",
+			    (unsigned long)ts_ns, rem_nsec / 1000UL);
+	va_start(args, fmt);
+	msg_len = vscnprintf(line + pfx_len, sizeof(line) - pfx_len, fmt, args);
+	va_end(args);
 
-	if (snap.spi_fifo.count)
-		fifo_avg = div64_u64(snap.spi_fifo.sum_ns, snap.spi_fifo.count) / 1000ULL;
-	if (snap.spi_dma.count)
-		dma_avg = div64_u64(snap.spi_dma.sum_ns, snap.spi_dma.count) / 1000ULL;
-	if (snap.frame_dt.count)
-		dt_avg = div64_u64(snap.frame_dt.sum_ns, snap.frame_dt.count) / 1000ULL;
-	if (snap.diff_pipe.count)
-		d_pipe_avg = div64_u64(snap.diff_pipe.sum_ns, snap.diff_pipe.count) / 1000ULL;
-	if (snap.diff_mdata_spi.count)
-		d_spi_avg = div64_u64(snap.diff_mdata_spi.sum_ns, snap.diff_mdata_spi.count) / 1000ULL;
-	if (snap.diff_decode.count)
-		d_dec_avg = div64_u64(snap.diff_decode.sum_ns, snap.diff_decode.count) / 1000ULL;
+	tot_len = pfx_len + msg_len;
+	if (tot_len <= 0)
+		return;
+	if (tot_len >= (int)sizeof(line))
+		tot_len = sizeof(line) - 1;
+	if (line[tot_len - 1] != '\n') {
+		if (tot_len < (int)sizeof(line) - 1) {
+			line[tot_len++] = '\n';
+			line[tot_len] = '\0';
+		} else {
+			line[tot_len - 1] = '\n';
+		}
+	}
 
-	return scnprintf(buf, PAGE_SIZE,
-		"dma_buf_aligned: %d (xbuf=%p rbuf=%p)\n"
-		"spi_fifo_count: %llu\n"
-		"spi_fifo_min_us: %llu\n"
-		"spi_fifo_avg_us: %llu\n"
-		"spi_fifo_max_us: %llu\n"
-		"spi_dma_count: %llu\n"
-		"spi_dma_min_us: %llu\n"
-		"spi_dma_avg_us: %llu\n"
-		"spi_dma_max_us: %llu\n"
-		"dt_count: %llu\n"
-		"dt_min_us: %llu\n"
-		"dt_avg_us: %llu\n"
-		"dt_max_us: %llu\n"
-		"irq_frames: %llu\n"
-		"held_frames: %llu\n"
-		"missed_frames: %llu\n"
-		"spi_errors: %llu\n"
-		"spi_read_retries: %llu\n"
-		"diff_pipe_us(min/avg/max): %llu / %llu / %llu\n"
-		"diff_mdata_spi_us(min/avg/max): %llu / %llu / %llu\n"
-		"diff_decode_us(min/avg/max): %llu / %llu / %llu\n"
-		"expected_frame_period_us: %u\n",
-		dma_aligned ? 1 : 0, ts ? ts->xbuf : NULL, ts ? ts->rbuf : NULL,
-		snap.spi_fifo.count,
-		snap.spi_fifo.count ? (snap.spi_fifo.min_ns / 1000ULL) : 0ULL,
-		fifo_avg,
-		snap.spi_fifo.max_ns / 1000ULL,
-		snap.spi_dma.count,
-		snap.spi_dma.count ? (snap.spi_dma.min_ns / 1000ULL) : 0ULL,
-		dma_avg,
-		snap.spi_dma.max_ns / 1000ULL,
-		snap.frame_dt.count,
-		snap.frame_dt.count ? (snap.frame_dt.min_ns / 1000ULL) : 0ULL,
-		dt_avg,
-		snap.frame_dt.max_ns / 1000ULL,
-		snap.irq_frames,
-		snap.held_frames,
-		snap.missed_frames,
-		snap.spi_errors,
-		snap.spi_read_retries,
-		snap.diff_pipe.count ? (snap.diff_pipe.min_ns / 1000ULL) : 0ULL,
-		d_pipe_avg,
-		snap.diff_pipe.max_ns / 1000ULL,
-		snap.diff_mdata_spi.count ? (snap.diff_mdata_spi.min_ns / 1000ULL) : 0ULL,
-		d_spi_avg,
-		snap.diff_mdata_spi.max_ns / 1000ULL,
-		snap.diff_decode.count ? (snap.diff_decode.min_ns / 1000ULL) : 0ULL,
-		d_dec_avg,
-		snap.diff_decode.max_ns / 1000ULL,
-		READ_ONCE(expected_frame_period_us));
+	spin_lock_irqsave(&nvt_drift_log_lock, flags);
+	while (nvt_drift_log_len + (size_t)tot_len >= sizeof(nvt_drift_log_buf)) {
+		char *nl = memchr(nvt_drift_log_buf, '\n', nvt_drift_log_len);
+		size_t drop;
+
+		if (!nl) {
+			nvt_drift_log_len = 0;
+			break;
+		}
+		drop = (size_t)(nl - nvt_drift_log_buf) + 1;
+		memmove(nvt_drift_log_buf, nl + 1, nvt_drift_log_len - drop);
+		nvt_drift_log_len -= drop;
+	}
+	memcpy(nvt_drift_log_buf + nvt_drift_log_len, line, tot_len);
+	nvt_drift_log_len += (size_t)tot_len;
+	nvt_drift_log_buf[nvt_drift_log_len] = '\0';
+	spin_unlock_irqrestore(&nvt_drift_log_lock, flags);
 }
 
-static ssize_t touch_stats_store(struct kobject *kobj, struct kobj_attribute *attr, const char *buf, size_t count)
+static ssize_t drift_log_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
 {
-	bool val;
+	unsigned long flags;
+	ssize_t ret;
+
+	spin_lock_irqsave(&nvt_drift_log_lock, flags);
+	ret = scnprintf(buf, PAGE_SIZE, "%s", nvt_drift_log_buf);
+	spin_unlock_irqrestore(&nvt_drift_log_lock, flags);
+	return ret;
+}
+
+static ssize_t drift_log_store(struct kobject *kobj, struct kobj_attribute *attr,
+			       const char *buf, size_t count)
+{
 	unsigned long flags;
 
-	if (kstrtobool(buf, &val))
-		return -EINVAL;
-	if (val) {
-		spin_lock_irqsave(&nvt_stats_lock, flags);
-		memset(&nvt_stats, 0, sizeof(nvt_stats));
-		spin_unlock_irqrestore(&nvt_stats_lock, flags);
-	}
+	spin_lock_irqsave(&nvt_drift_log_lock, flags);
+	nvt_drift_log_len = 0;
+	nvt_drift_log_buf[0] = '\0';
+	spin_unlock_irqrestore(&nvt_drift_log_lock, flags);
 	return count;
 }
 
-static struct kobj_attribute nvt_attr_touch_stats =
-	__ATTR(touch_stats, 0644, touch_stats_show, touch_stats_store);
-static struct kobj_attribute nvt_attr_spi_read_stats =
-	__ATTR(spi_read_stats, 0644, touch_stats_show, touch_stats_store);
-NVT_UINT_ATTR(expected_frame_period_us, expected_frame_period_us, 0U, 100000U);
+static struct kobj_attribute nvt_attr_drift_log =
+	__ATTR(drift_log, 0644, drift_log_show, drift_log_store);
 
-static struct attribute *nvt_dm_test_attrs[] = {
-	&nvt_attr_fifo_fast_read.attr,
-	&nvt_attr_game_mode_boost.attr,
-	NULL,
-};
+static ssize_t info_show(struct kobject *kobj, struct kobj_attribute *attr,
+			 char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE,
+			 "Created by @thesqvay\n\n"
+			 "This Novatek touchscreen matrix drift monitor automatically detects matrix drift that can cause the touchscreen to become unresponsive.\n");
+}
 
-static const struct attribute_group nvt_dm_test_attr_group = {
-	.attrs = nvt_dm_test_attrs,
-};
+static struct kobj_attribute nvt_attr_info = __ATTR_RO(info);
 
 static struct attribute *nvt_dm_attrs[] = {
 	&nvt_attr_spi_flash_speed_x10.attr,
@@ -1656,9 +1829,10 @@ static struct attribute *nvt_dm_attrs[] = {
 	&nvt_attr_low_avg_limit.attr,
 	&nvt_attr_low_cell_limit.attr,
 	&nvt_attr_low_area_percent.attr,
-	&nvt_attr_touch_stats.attr,
-	&nvt_attr_spi_read_stats.attr,
-	&nvt_attr_expected_frame_period_us.attr,
+	&nvt_attr_high_peak_limit.attr,
+	&nvt_attr_peak_min_cells.attr,
+	&nvt_attr_peak_confirm_count.attr,
+	&nvt_attr_drift_log.attr,
 	NULL,
 };
 
@@ -1672,19 +1846,15 @@ static uint8_t recovery_cnt = 0;
 static uint8_t spi_err_cnt = 0;
 #endif
 
+#if MT_PROTOCOL_B
+static uint32_t nvt_hold_slot_mask;
+#endif
+
 static void nvt_release_all_fingers(void);
 
-static unsigned int recovery_backoff_ms = 500;
+static unsigned int recovery_backoff_ms = 100;
 static unsigned long last_fw_recovery_jiffies;
-static atomic_t recovery_in_progress = ATOMIC_INIT(0);
-static atomic_t nvt_touch_irq_fired = ATOMIC_INIT(0);
-static bool nvt_diff_preempt_active;
-
-bool nvt_diff_touch_preempted(void)
-{
-	return READ_ONCE(nvt_diff_preempt_active) &&
-	       (atomic_read(&nvt_touch_irq_fired) != 0 || atomic_read(&active_fingers) > 0);
-}
+atomic_t recovery_in_progress = ATOMIC_INIT(0);
 
 static void nvt_hw_reset_pulse(void)
 {
@@ -1693,67 +1863,134 @@ static void nvt_hw_reset_pulse(void)
 		gpio_set_value(ts->reset_gpio, 0);
 		usleep_range(2000, 2500);
 		gpio_set_value(ts->reset_gpio, 1);
-		usleep_range(10000, 11000);
+		usleep_range(3000, 3500);
 		if (gpio_get_value(ts->reset_gpio) == 0)
 			NVT_ERR("reset_gpio failed to return high after pulse!\n");
 	}
 #endif
 }
 
-static int nvt_do_fw_recovery(const char *reason, bool verbose)
+static irqreturn_t nvt_ts_work_func(int irq, void *dev_id);
+
+extern s64 nvt_last_fw_rst_us;
+extern s64 nvt_last_fw_sram_us;
+extern s64 nvt_last_fw_crc_us;
+extern s64 nvt_last_fw_boot_us;
+extern s64 nvt_last_fw_init_us;
+static ktime_t nvt_drift_detect_ts;
+
+static int nvt_do_fw_recovery(bool reset_first)
 {
-	bool was_irq_enabled;
+	bool was_irq_enabled = false;
 	int32_t ret = 0;
+	ktime_t r_t0, r_t_irq_off, r_t_lk, r_t_rel, r_t_rst, r_t_fw, r_t_end, det_ts;
+	s64 r_irq_off_us = 0, r_lk_us = 0, r_rel_us = 0, r_rst_us = 0, r_fw_us = 0;
+	s64 r_irq_on_us = 0, r_tot_us = 0, react_us = 0;
+	bool r_did_work = false;
 
 	if (!bTouchIsAwake)
 		return -EAGAIN;
-
+	if (time_before(jiffies, READ_ONCE(last_fw_recovery_jiffies) +
+			msecs_to_jiffies(READ_ONCE(recovery_backoff_ms))))
+		return -EAGAIN;
 	if (atomic_xchg(&recovery_in_progress, 1))
 		return -EBUSY;
-
-	was_irq_enabled = READ_ONCE(ts->irq_enabled);
-	if (was_irq_enabled)
-		nvt_irq_enable(false);
-
+	r_t0 = ktime_get();
+	det_ts = READ_ONCE(nvt_drift_detect_ts);
+	if (det_ts > 0) {
+		WRITE_ONCE(nvt_drift_detect_ts, 0);
+		react_us = ktime_us_delta(r_t0, det_ts);
+		if (react_us < 0)
+			react_us = 0;
+	}
+	r_t_irq_off = ktime_get();
 	mutex_lock(&ts->lock);
-
+	r_t_lk = ktime_get();
 	if (!bTouchIsAwake) {
 		ret = -EAGAIN;
 		goto out_unlock;
 	}
-
-	if (time_before(jiffies, last_fw_recovery_jiffies + msecs_to_jiffies(READ_ONCE(recovery_backoff_ms)))) {
-		if (verbose)
-			NVT_LOG("nvt: %s recovery rate-limited (%ums backoff)\n",
-				reason, READ_ONCE(recovery_backoff_ms));
+	if (time_before(jiffies, last_fw_recovery_jiffies +
+			msecs_to_jiffies(READ_ONCE(recovery_backoff_ms)))) {
 		ret = -EAGAIN;
 		goto out_unlock;
 	}
-
+	was_irq_enabled = nvt_irq_disable_for_recovery();
+	r_t_irq_off = ktime_get();
+	r_did_work = true;
 	nvt_release_all_fingers();
-	nvt_hw_reset_pulse();
-
-	ret = nvt_update_firmware(ts->boot_update_firmware_name);
-	if (ret == 0)
-		ret = nvt_check_fw_reset_state(RESET_STATE_REK);
-
-	last_fw_recovery_jiffies = jiffies;
-	if (ret) {
-		recovery_backoff_ms = min(recovery_backoff_ms * 2U, 8000U);
-		if (verbose)
-			NVT_ERR("nvt: %s firmware recovery failed (%d), next backoff=%ums\n",
-				reason, ret, recovery_backoff_ms);
-	} else {
-		recovery_backoff_ms = 500U;
-		if (verbose)
-			NVT_LOG("nvt: %s firmware recovery completed\n", reason);
+	r_t_rel = ktime_get();
+	if (reset_first)
+		nvt_hw_reset_pulse();
+	r_t_rst = ktime_get();
+	ret = nvt_update_firmware_fast(ts->boot_update_firmware_name);
+	if (ret != 0 && !reset_first) {
+		nvt_hw_reset_pulse();
+		r_t_rst = ktime_get();
+		ret = nvt_update_firmware_fast(ts->boot_update_firmware_name);
 	}
+	r_t_fw = ktime_get();
 
+	r_irq_off_us = ktime_us_delta(r_t_irq_off, r_t0);
+	r_lk_us = ktime_us_delta(r_t_lk, r_t_irq_off);
+	r_rel_us = ktime_us_delta(r_t_rel, r_t_lk);
+	r_rst_us = ktime_us_delta(r_t_rst, r_t_rel);
+	r_fw_us = ktime_us_delta(r_t_fw, r_t_rst);
+	WRITE_ONCE(last_fw_recovery_jiffies, jiffies);
+	WRITE_ONCE(recovery_backoff_ms, ret ? min(recovery_backoff_ms * 2U, 2000U) : 100U);
 out_unlock:
-	if (was_irq_enabled && bTouchIsAwake)
-		nvt_irq_enable(true);
 	mutex_unlock(&ts->lock);
+	{
+		ktime_t r_t_irq0 = ktime_get();
+		if (was_irq_enabled || ret == 0)
+			nvt_irq_enable_if_awake();
+		r_t_end = ktime_get();
+		r_irq_on_us = ktime_us_delta(r_t_end, r_t_irq0);
+		r_tot_us = ktime_us_delta(r_t_end, r_t0);
+	}
 	atomic_set(&recovery_in_progress, 0);
+#if NVT_USB_PLUGIN
+	if (r_did_work && ret == 0) {
+		WRITE_ONCE(last_nvt_usb_state, -1);
+		if (g_touchscreen_usb_pulgin.valid)
+			schedule_work(&nvt_usb_plugin_work);
+	}
+#endif
+	if (r_did_work) {
+		s64 fw_rst = READ_ONCE(nvt_last_fw_rst_us);
+		s64 fw_sram = READ_ONCE(nvt_last_fw_sram_us);
+		s64 fw_crc = READ_ONCE(nvt_last_fw_crc_us);
+		s64 fw_boot = READ_ONCE(nvt_last_fw_boot_us);
+		s64 fw_init = READ_ONCE(nvt_last_fw_init_us);
+
+		if (ret) {
+			NVT_ERR("touch_recovery [FAIL] [|] reaction_time=%lldus [|] took=%lldus | irq_off=%lld lk=%lld rel=%lld rst=%lld fw=%lld(rst=%lld,sram=%lld,crc=%lld,boot=%lld,init=%lld) irq_on=%lld\n",
+				(long long)react_us, (long long)r_tot_us,
+				(long long)r_irq_off_us, (long long)r_lk_us,
+				(long long)r_rel_us, (long long)r_rst_us, (long long)r_fw_us,
+				(long long)fw_rst, (long long)fw_sram, (long long)fw_crc,
+				(long long)fw_boot, (long long)fw_init, (long long)r_irq_on_us);
+			nvt_drift_log_append("touch_recovery [FAIL] [|] reaction_time=%lldus [|] took=%lldus | irq_off=%lld lk=%lld rel=%lld rst=%lld fw=%lld(rst=%lld,sram=%lld,crc=%lld,boot=%lld,init=%lld) irq_on=%lld\n",
+				(long long)react_us, (long long)r_tot_us,
+				(long long)r_irq_off_us, (long long)r_lk_us,
+				(long long)r_rel_us, (long long)r_rst_us, (long long)r_fw_us,
+				(long long)fw_rst, (long long)fw_sram, (long long)fw_crc,
+				(long long)fw_boot, (long long)fw_init, (long long)r_irq_on_us);
+		} else {
+			NVT_LOG("touch_recovery [SUCCEED] [|] reaction_time=%lldus [|] took=%lldus | irq_off=%lld lk=%lld rel=%lld rst=%lld fw=%lld(rst=%lld,sram=%lld,crc=%lld,boot=%lld,init=%lld) irq_on=%lld\n",
+				(long long)react_us, (long long)r_tot_us,
+				(long long)r_irq_off_us, (long long)r_lk_us,
+				(long long)r_rel_us, (long long)r_rst_us, (long long)r_fw_us,
+				(long long)fw_rst, (long long)fw_sram, (long long)fw_crc,
+				(long long)fw_boot, (long long)fw_init, (long long)r_irq_on_us);
+			nvt_drift_log_append("touch_recovery [SUCCEED] [|] reaction_time=%lldus [|] took=%lldus | irq_off=%lld lk=%lld rel=%lld rst=%lld fw=%lld(rst=%lld,sram=%lld,crc=%lld,boot=%lld,init=%lld) irq_on=%lld\n",
+				(long long)react_us, (long long)r_tot_us,
+				(long long)r_irq_off_us, (long long)r_lk_us,
+				(long long)r_rel_us, (long long)r_rst_us, (long long)r_fw_us,
+				(long long)fw_rst, (long long)fw_sram, (long long)fw_crc,
+				(long long)fw_boot, (long long)fw_init, (long long)r_irq_on_us);
+		}
+	}
 	return ret;
 }
 
@@ -1801,8 +2038,7 @@ static void nvt_esd_check_func(struct work_struct *work)
 				timer, irq_storm, empty_irqs, touch_stuck, esd_retry);
 			nvt_release_all_fingers();
 #if NVT_TOUCH_WDT_RECOVERY
-			if (nvt_wdt_recovery_wq && !atomic_xchg(&wdt_recovery_pending, 1))
-				queue_work(nvt_wdt_recovery_wq, &nvt_wdt_recovery_work);
+			nvt_queue_wdt_recovery();
 #endif
 			esd_retry++;
 		}
@@ -1822,124 +2058,173 @@ static void nvt_esd_check_func(struct work_struct *work)
 #ifndef NORMAL_MODE
 #define NORMAL_MODE 0x00
 #endif
+static atomic_t nvt_early_unblank_seen = ATOMIC_INIT(1);
 static int32_t nvt_diff_buf[1024];
 static uint8_t diff_recovery_fail_cnt = 0;
-static DECLARE_WAIT_QUEUE_HEAD(nvt_frame_end_wq);
-static atomic_t nvt_wait_frame_end = ATOMIC_INIT(0);
-static unsigned long nvt_last_frame_irq_jiffies;
+static unsigned int diff_measure_fail_cnt;
+static unsigned int diff_peak_streak;
 extern int32_t nvt_change_mode(uint8_t mode);
-extern int32_t nvt_get_fw_pipe(void);
-extern int32_t nvt_read_mdata(uint32_t xdata_addr, uint32_t xdata_btn_addr);
-extern int32_t nvt_get_mdata(int32_t *buf, uint8_t *m_x_num, uint8_t *m_y_num);
+extern int32_t nvt_read_mdata_buf(uint32_t xdata_addr, uint32_t xdata_btn_addr, int32_t *out_buf);
 
-/* Returns: 1 = drift detected, 0 = ok, <0 = invalid/error measurement */
-static int nvt_check_diff_drift(void)
+struct nvt_diff_timing {
+	s64 lock_wait_us, page_us, cmd_us, adc_us, adc_spi_us, adc_wait_us, pipe_us, spi_rd_us, dec_us, out_us, total_us;
+	int adc_n;
+	uint8_t pipe;
+};
+
+static int nvt_read_diff_frame_locked(struct nvt_diff_timing *tm, bool trace)
 {
 	int total = ts->x_num * ts->y_num;
-	int i, pos_cnt = 0, neg_cnt = 0, corrupt_cnt = 0, ret = 0;
+	int ret = 0, pipe;
+	ktime_t t_start = 0, t_page_done = 0, t_cmd_done = 0;
+	ktime_t t_mode_in = 0, t_pipe_done = 0, t_spi_done = 0, t_out_start = 0;
+	bool sent_cmd = false;
+	uint8_t cmd_buf[3] = { EVENT_MAP_HOST_CMD, TEST_MODE_2, 0x00 };
+
+	if (total <= 0 || (size_t)total + TOUCH_KEY_NUM > 1024)
+		return -EINVAL;
+	if (atomic_read(&recovery_in_progress))
+		return -EBUSY;
+	if (trace)
+		t_start = ktime_get();
+	{
+		struct spi_message m;
+		struct spi_transfer t[2];
+		uint32_t page_addr = ts->mmap->EVENT_BUF_ADDR | EVENT_MAP_HOST_CMD;
+		int retries = 0;
+
+		memset(t, 0, sizeof(t));
+		mutex_lock(&ts->xbuf_lock);
+		ts->xbuf[0] = SPI_WRITE_MASK(0xFF);
+		ts->xbuf[1] = (page_addr >> 15) & 0xFF;
+		ts->xbuf[2] = (page_addr >> 7) & 0xFF;
+		ts->xbuf[4] = SPI_WRITE_MASK(cmd_buf[0]);
+		ts->xbuf[5] = cmd_buf[1];
+		ts->xbuf[6] = cmd_buf[2];
+
+		t[0].tx_buf = &ts->xbuf[0];
+		t[0].len = 3;
+		t[0].cs_change = 1;
+		t[1].tx_buf = &ts->xbuf[4];
+		t[1].len = 3;
+
+		spi_message_init(&m);
+		spi_message_add_tail(&t[0], &m);
+		spi_message_add_tail(&t[1], &m);
+
+		while (retries < 5) {
+			ret = spi_sync(ts->client, &m);
+			if (ret == 0)
+				break;
+			retries++;
+			nvt_spi_retry_delay();
+		}
+		mutex_unlock(&ts->xbuf_lock);
+	}
+	if (trace)
+		t_page_done = t_cmd_done = ktime_get();
+	if (ret < 0)
+		goto out_bus;
+	sent_cmd = true;
+	ret = nvt_check_fw_status_nopage_fast();
+	if (ret < 0)
+		goto out_bus;
+	pipe = ret;
+	tm->pipe = (uint8_t)pipe;
+	if (trace) {
+		t_mode_in = ktime_get();
+		tm->page_us = ktime_us_delta(t_page_done, t_start);
+		tm->cmd_us = ktime_us_delta(t_cmd_done, t_page_done);
+		tm->adc_us = ktime_us_delta(t_mode_in, t_cmd_done);
+		tm->adc_n = READ_ONCE(nvt_last_adc_n);
+		tm->adc_spi_us = READ_ONCE(nvt_last_adc_spi_us);
+		tm->adc_wait_us = READ_ONCE(nvt_last_adc_wait_us);
+	}
+	{
+		u64 t0 = 0, t1 = 0, t2 = 0, t3 = 0;
+		unsigned long flags;
+
+		if (trace) {
+			t0 = ktime_get_ns();
+			t1 = ktime_get_ns();
+			t_pipe_done = ktime_get();
+		}
+		ret = (pipe == 0)
+			? nvt_read_mdata_buf(ts->mmap->DIFF_PIPE0_ADDR, ts->mmap->DIFF_BTN_PIPE0_ADDR, nvt_diff_buf)
+			: nvt_read_mdata_buf(ts->mmap->DIFF_PIPE1_ADDR, ts->mmap->DIFF_BTN_PIPE1_ADDR, nvt_diff_buf);
+		if (trace) {
+			t2 = ktime_get_ns();
+			t_spi_done = ktime_get();
+		}
+		if (ret < 0)
+			goto out_bus;
+		if (trace) {
+			t3 = ktime_get_ns();
+			tm->pipe_us = ktime_us_delta(t_pipe_done, t_mode_in);
+			tm->spi_rd_us = ktime_us_delta(t_spi_done, t_pipe_done);
+			tm->dec_us = (s64)((t3 - t2) / 1000ULL);
+		}
+	}
+out_bus:
+	if (sent_cmd) {
+		int cleanup_ret;
+
+		if (trace)
+			t_out_start = ktime_get();
+		cleanup_ret = nvt_change_mode(NORMAL_MODE);
+		if (cleanup_ret < 0) {
+			usleep_range(1000, 1200);
+			cleanup_ret = nvt_change_mode(NORMAL_MODE);
+		}
+		if (cleanup_ret < 0) {
+			NVT_ERR("nvt_drift_monitor: failed to restore NORMAL_MODE (%d)\n", cleanup_ret);
+			if (ret >= 0)
+				ret = cleanup_ret;
+		}
+		if (trace) {
+			ktime_t t_done = ktime_get();
+			tm->out_us = ktime_us_delta(t_done, t_out_start);
+			tm->total_us = ktime_us_delta(t_done, t_start);
+		}
+	}
+	if (ret < 0)
+		return ret;
+#if NVT_TOUCH_WDT_RECOVERY
+	recovery_cnt = 0;
+	spi_err_cnt = 0;
+#endif
+	return 0;
+}
+
+static int nvt_analyze_diff_frame(const struct nvt_diff_timing *tm, bool log_sum)
+{
+	int total = ts->x_num * ts->y_num;
+	int i, pos_cnt = 0, neg_cnt = 0, peak_cnt = 0, corrupt_cnt = 0;
 	int64_t sum = 0;
-	int32_t min_val = INT_MAX, max_val = INT_MIN, avg_val = 0;
-	uint8_t x_num = 0, y_num = 0, pipe = 0;
+	int32_t min_val = INT_MAX, max_val = INT_MIN, avg_val;
 	int p_val = READ_ONCE(high_cell_limit);
 	int p_pct = clamp(READ_ONCE(high_area_percent), 1, 100);
 	int p_avg = READ_ONCE(high_avg_limit);
 	int n_val = READ_ONCE(low_cell_limit);
 	int n_pct = clamp(READ_ONCE(low_area_percent), 1, 100);
 	int n_avg = READ_ONCE(low_avg_limit);
-	bool log_sum = READ_ONCE(debug_logs);
-	bool is_drift = false;
-	ktime_t t_start, t_mode_in, t_read_done, t_end;
-	s64 elapsed_us = 0, in_us = 0, read_us = 0, out_us = 0;
-	if (total <= 0 || total > 1024)
-		return -EINVAL;
+	int pk_hi = READ_ONCE(high_peak_limit);
+	int pk_thr = (pk_hi > 0) ? pk_hi : INT_MAX;
+	unsigned int pk_cells = clamp_t(unsigned int, READ_ONCE(peak_min_cells), 1U, 576U);
+	unsigned int pk_need = clamp_t(unsigned int, READ_ONCE(peak_confirm_count), 1U, 20U);
 
-	if (atomic_read(&recovery_in_progress))
-		return -EBUSY;
+	ktime_t t_dec0 = 0;
+	s64 dec_real_us = 0, irq_off_us = 0, irq_on_us = 0, took_us = 0;
 
-	if (time_before(jiffies, READ_ONCE(nvt_last_frame_irq_jiffies) + msecs_to_jiffies(25))) {
-		atomic_set(&nvt_wait_frame_end, 1);
-		wait_event_timeout(nvt_frame_end_wq,
-				   atomic_read(&nvt_wait_frame_end) == 0 || !READ_ONCE(bTouchIsAwake),
-				   msecs_to_jiffies(20));
-		atomic_set(&nvt_wait_frame_end, 0);
-		if (!READ_ONCE(bTouchIsAwake))
-			return -EAGAIN;
+	if (log_sum) {
+		t_dec0 = ktime_get();
+		irq_off_us = READ_ONCE(nvt_last_irq_off_us);
+		irq_on_us = READ_ONCE(nvt_last_irq_on_us);
 	}
-
-	t_start = ktime_get();
-	{
-		uint8_t cmd_buf[3] = { EVENT_MAP_HOST_CMD, TEST_MODE_2, 0x00 };
-		atomic_set(&nvt_touch_irq_fired, 0);
-		WRITE_ONCE(nvt_diff_preempt_active, true);
-		ret = nvt_set_page(ts->mmap->EVENT_BUF_ADDR | EVENT_MAP_HOST_CMD);
-		if (ret < 0)
-			goto out_bus;
-		ret = CTP_SPI_WRITE(ts->client, cmd_buf, 3);
-		if (ret < 0)
-			goto out_bus;
-		ret = nvt_check_fw_status_diff();
-		if (ret < 0)
-			goto out_bus;
-	}
-
-	t_mode_in = ktime_get();
-	{
-		u64 t0 = ktime_get_ns(), t1, t2, t3;
-		unsigned long flags;
-
-		ret = nvt_get_fw_pipe();
-		t1 = ktime_get_ns();
-		if (ret < 0)
-			goto out_bus;
-		pipe = (uint8_t)ret;
-		ret = (pipe == 0) ? nvt_read_mdata(ts->mmap->DIFF_PIPE0_ADDR, ts->mmap->DIFF_BTN_PIPE0_ADDR)
-				  : nvt_read_mdata(ts->mmap->DIFF_PIPE1_ADDR, ts->mmap->DIFF_BTN_PIPE1_ADDR);
-		t2 = ktime_get_ns();
-		if (ret < 0)
-			goto out_bus;
-
-		ret = nvt_get_mdata(nvt_diff_buf, &x_num, &y_num);
-		t3 = ktime_get_ns();
-		if (ret < 0)
-			goto out_bus;
-
-		spin_lock_irqsave(&nvt_stats_lock, flags);
-		nvt_latency_update(&nvt_stats.diff_pipe, t1 - t0);
-		nvt_latency_update(&nvt_stats.diff_mdata_spi, t2 - t1);
-		nvt_latency_update(&nvt_stats.diff_decode, t3 - t2);
-		spin_unlock_irqrestore(&nvt_stats_lock, flags);
-	}
-
-	if ((x_num != ts->x_num) || (y_num != ts->y_num)) {
-		if (log_sum)
-			NVT_ERR("nvt_drift_monitor: invalid matrix size (%u x %u != %u x %u)\n",
-				x_num, y_num, ts->x_num, ts->y_num);
-		ret = -EIO;
-	}
-
-out_bus:
-	WRITE_ONCE(nvt_diff_preempt_active, false);
-	t_read_done = ktime_get();
-	{
-		int cleanup_ret = nvt_change_mode(NORMAL_MODE);
-		if (cleanup_ret < 0) {
-			NVT_ERR("nvt_drift_monitor: failed to restore NORMAL_MODE (%d)\n", cleanup_ret);
-			if (ret >= 0)
-				ret = cleanup_ret;
-		}
-	}
-	t_end = ktime_get();
-	if (ret < 0)
-		return ret;
-
-#if NVT_TOUCH_WDT_RECOVERY
-	recovery_cnt = 0;
-	spi_err_cnt = 0;
-#endif
 
 	for (i = 0; i < total; i++) {
 		int32_t v = nvt_diff_buf[i];
-		if (v < -4096 || v > 4096)
+		if (unlikely(v < -4096 || v > 4096))
 			corrupt_cnt++;
 		sum += v;
 		if (v < min_val)
@@ -1950,106 +2235,224 @@ out_bus:
 			pos_cnt++;
 		if (v <= n_val)
 			neg_cnt++;
+		if (v >= pk_thr)
+			peak_cnt++;
 	}
-
 	avg_val = (int32_t)div_s64(sum, total);
-	elapsed_us = ktime_us_delta(t_end, t_start);
-	in_us = ktime_us_delta(t_mode_in, t_start);
-	read_us = ktime_us_delta(t_read_done, t_mode_in);
-	out_us = ktime_us_delta(t_end, t_read_done);
-
+	if (log_sum) {
+		dec_real_us = ktime_us_delta(ktime_get(), t_dec0);
+		took_us = tm->total_us + tm->lock_wait_us + dec_real_us;
+	}
 	if (corrupt_cnt > 0 || (min_val == max_val && min_val != 0)) {
+		diff_peak_streak = 0;
 		if (log_sum)
-			NVT_ERR("nvt_drift_monitor: CORRUPT DIFF frame ignored [corrupt=%d/%d, avg=%d, min=%d, max=%d] took=%lldus(in=%lld,read=%lld,out=%lld)\n",
-				corrupt_cnt, total, avg_val, min_val, max_val,
-				elapsed_us, in_us, read_us, out_us);
+			NVT_ERR("diff_check [CORRUPT] [|] stats: corrupt=%d/%d avg=%d min=%d max=%d pipe=%u [|] took=%lldus | irq_off=%lld lk=%lld page=%lld cmd=%lld adc=%lld(n=%d,spi=%lld,wait=%lld) rd=%lld out=%lld dec=%lld irq_on=%lld\n",
+				corrupt_cnt, total, avg_val, min_val, max_val, tm->pipe,
+				(long long)took_us, (long long)irq_off_us, (long long)tm->lock_wait_us,
+			(long long)tm->page_us, (long long)tm->cmd_us, (long long)tm->adc_us,
+			tm->adc_n, (long long)tm->adc_spi_us, (long long)tm->adc_wait_us,
+			(long long)tm->spi_rd_us, (long long)tm->out_us, (long long)dec_real_us, (long long)irq_on_us);
 		return -EIO;
 	}
-
 	if ((pos_cnt * 100 >= total * p_pct) || (avg_val >= p_avg) ||
-	    (neg_cnt * 100 >= total * n_pct) || (avg_val <= n_avg))
-		is_drift = true;
-
-	if (is_drift) {
-		diff_drift_streak++;
+	    (neg_cnt * 100 >= total * n_pct) || (avg_val <= n_avg)) {
+		diff_peak_streak = 0;
+		WRITE_ONCE(nvt_drift_detect_ts, ktime_get());
 		if (log_sum)
-			NVT_ERR("nvt_drift_monitor: DRIFT DETECTED DIFF[avg=%d, min=%d, max=%d, pos=%d/%d, neg=%d/%d] pipe=%u fw=0x%02X pid=%04X streak=%d took=%lldus(in=%lld,read=%lld,out=%lld) -> recovering\n",
-				avg_val, min_val, max_val, pos_cnt, total, neg_cnt, total, pipe, ts->fw_ver, ts->nvt_pid, diff_drift_streak, elapsed_us, in_us, read_us, out_us);
+			NVT_ERR("diff_check [DRIFT] [|] stats: avg=%d min=%d max=%d high=%d/%d low=%d/%d pk=%d pipe=%u [|] took=%lldus | irq_off=%lld lk=%lld page=%lld cmd=%lld adc=%lld(n=%d,spi=%lld,wait=%lld) rd=%lld out=%lld dec=%lld irq_on=%lld\n",
+				avg_val, min_val, max_val, pos_cnt, total, neg_cnt, total, peak_cnt, tm->pipe,
+				(long long)took_us, (long long)irq_off_us, (long long)tm->lock_wait_us,
+			(long long)tm->page_us, (long long)tm->cmd_us, (long long)tm->adc_us,
+			tm->adc_n, (long long)tm->adc_spi_us, (long long)tm->adc_wait_us,
+			(long long)tm->spi_rd_us, (long long)tm->out_us, (long long)dec_real_us, (long long)irq_on_us);
+		if (log_sum)
+			nvt_drift_log_append("diff_check [DRIFT] [|] stats: avg=%d min=%d max=%d high=%d/%d low=%d/%d pk=%d pipe=%u [|] took=%lldus | irq_off=%lld lk=%lld page=%lld cmd=%lld adc=%lld(n=%d,spi=%lld,wait=%lld) rd=%lld out=%lld dec=%lld irq_on=%lld\n",
+					avg_val, min_val, max_val, pos_cnt, total, neg_cnt, total, peak_cnt, tm->pipe,
+					(long long)took_us, (long long)irq_off_us, (long long)tm->lock_wait_us,
+					(long long)tm->page_us, (long long)tm->cmd_us, (long long)tm->adc_us,
+					tm->adc_n, (long long)tm->adc_spi_us, (long long)tm->adc_wait_us,
+					(long long)tm->spi_rd_us, (long long)tm->out_us, (long long)dec_real_us, (long long)irq_on_us);
+		else
+			nvt_drift_log_append("diff_check [DRIFT]: avg=%d min=%d max=%d high=%d/%d low=%d/%d pk=%d pipe=%u\n",
+					avg_val, min_val, max_val, pos_cnt, total, neg_cnt, total, peak_cnt, tm->pipe);
 		return 1;
 	}
-
+	if (pk_hi > 0 && peak_cnt >= (int)pk_cells) {
+		if (++diff_peak_streak >= pk_need) {
+			diff_peak_streak = 0;
+			WRITE_ONCE(nvt_drift_detect_ts, ktime_get());
+			if (log_sum)
+				NVT_ERR("diff_check [PEAK] [|] stats: avg=%d min=%d max=%d high=%d/%d low=%d/%d pk=%d/%u pipe=%u [|] took=%lldus | irq_off=%lld lk=%lld page=%lld cmd=%lld adc=%lld(n=%d,spi=%lld,wait=%lld) rd=%lld out=%lld dec=%lld irq_on=%lld\n",
+					avg_val, min_val, max_val, pos_cnt, total, neg_cnt, total, peak_cnt, pk_cells, tm->pipe,
+						(long long)took_us, (long long)irq_off_us, (long long)tm->lock_wait_us,
+			(long long)tm->page_us, (long long)tm->cmd_us, (long long)tm->adc_us,
+			tm->adc_n, (long long)tm->adc_spi_us, (long long)tm->adc_wait_us,
+			(long long)tm->spi_rd_us, (long long)tm->out_us, (long long)dec_real_us, (long long)irq_on_us);
+			if (log_sum)
+				nvt_drift_log_append("diff_check [PEAK] [|] stats: avg=%d min=%d max=%d high=%d/%d low=%d/%d pk=%d/%u pipe=%u [|] took=%lldus | irq_off=%lld lk=%lld page=%lld cmd=%lld adc=%lld(n=%d,spi=%lld,wait=%lld) rd=%lld out=%lld dec=%lld irq_on=%lld\n",
+						avg_val, min_val, max_val, pos_cnt, total, neg_cnt, total, peak_cnt, pk_cells, tm->pipe,
+						(long long)took_us, (long long)irq_off_us, (long long)tm->lock_wait_us,
+						(long long)tm->page_us, (long long)tm->cmd_us, (long long)tm->adc_us,
+						tm->adc_n, (long long)tm->adc_spi_us, (long long)tm->adc_wait_us,
+						(long long)tm->spi_rd_us, (long long)tm->out_us, (long long)dec_real_us, (long long)irq_on_us);
+			else
+				nvt_drift_log_append("diff_check [PEAK]: avg=%d min=%d max=%d high=%d/%d low=%d/%d pk=%d/%u pipe=%u\n",
+						avg_val, min_val, max_val, pos_cnt, total, neg_cnt, total, peak_cnt, pk_cells, tm->pipe);
+			return 1;
+		}
+	} else {
+		diff_peak_streak = 0;
+	}
 	if (log_sum)
-		NVT_LOG("nvt_drift_monitor: ok DIFF[avg=%d, min=%d, max=%d, pos=%d/%d, neg=%d/%d] pipe=%u took=%lldus(in=%lld,read=%lld,out=%lld)\n",
-			avg_val, min_val, max_val, pos_cnt, total, neg_cnt, total, pipe, elapsed_us, in_us, read_us, out_us);
-	diff_drift_streak = 0;
+		NVT_LOG("diff_check [OK] [|] stats: avg=%d min=%d max=%d high=%d/%d low=%d/%d pk=%d pipe=%u [|] took=%lldus | irq_off=%lld lk=%lld page=%lld cmd=%lld adc=%lld(n=%d,spi=%lld,wait=%lld) rd=%lld out=%lld dec=%lld irq_on=%lld\n",
+			avg_val, min_val, max_val, pos_cnt, total, neg_cnt, total, peak_cnt, tm->pipe,
+			(long long)took_us, (long long)irq_off_us, (long long)tm->lock_wait_us,
+			(long long)tm->page_us, (long long)tm->cmd_us, (long long)tm->adc_us,
+			tm->adc_n, (long long)tm->adc_spi_us, (long long)tm->adc_wait_us,
+			(long long)tm->spi_rd_us, (long long)tm->out_us, (long long)dec_real_us, (long long)irq_on_us);
 	return 0;
+}
+
+static inline bool nvt_can_poll_diff(void)
+{
+	return READ_ONCE(bTouchIsAwake) && !atomic_read(&nvt_fb_is_blanked) &&
+	       !(ts && ts->dev_pm_suspend) && READ_ONCE(drift_monitor_enable) &&
+	       atomic_read(&active_fingers) == 0;
 }
 
 static void nvt_diff_check_func(struct work_struct *work)
 {
-	unsigned long next_delay = msecs_to_jiffies(clamp_t(unsigned int, READ_ONCE(idle_interval_ms), 500, 60000));
+	unsigned int idle_ms = clamp_t(unsigned int, READ_ONCE(idle_interval_ms), 500U, 60000U);
+	unsigned long next_delay = msecs_to_jiffies(idle_ms);
 	int status = 0;
-	bool log_sum = READ_ONCE(debug_logs);
+	bool log_sum = READ_ONCE(debug_logs), did_read = false;
+	struct nvt_diff_timing tm = {0};
 
-	if (!bTouchIsAwake || !READ_ONCE(drift_monitor_enable))
-		return;
-
-	if (atomic_read(&active_fingers) > 0) {
-		queue_delayed_work(nvt_diff_check_wq, &nvt_diff_check_work, msecs_to_jiffies(200));
+	if (!bTouchIsAwake || atomic_read(&nvt_fb_is_blanked) ||
+	    (ts && ts->dev_pm_suspend) || !READ_ONCE(drift_monitor_enable) ||
+	    atomic_read(&active_fingers) > 0) {
+		diff_measure_fail_cnt = 0;
 		return;
 	}
 
-	mutex_lock(&ts->lock);
-	if (bTouchIsAwake && READ_ONCE(drift_monitor_enable) && (atomic_read(&active_fingers) == 0))
-		status = nvt_check_diff_drift();
-	mutex_unlock(&ts->lock);
-
-	if (status == -EINTR || status == -EBUSY) {
+	{
+		ktime_t lk_t0 = log_sum ? ktime_get() : 0;
+		mutex_lock(&ts->lock);
 		if (log_sum)
-			NVT_LOG("nvt_drift_monitor: DIFF read preempted by touch/busy (%d), deferring %ums\n",
-				status, READ_ONCE(delay_after_touch_ms));
-		next_delay = msecs_to_jiffies(clamp_t(unsigned int, READ_ONCE(delay_after_touch_ms), 50U, 10000U));
-	} else if (status < 0) {
-		if (log_sum)
-			NVT_ERR("nvt_drift_monitor: measurement invalid (%d), skipping recovery\n", status);
-		next_delay = msecs_to_jiffies(2000);
-	} else if (status > 0) {
-		int rec_ret = nvt_do_fw_recovery("DIFF", log_sum);
-		if (rec_ret == 0)
-			diff_recovery_fail_cnt = 0;
+			tm.lock_wait_us = ktime_us_delta(ktime_get(), lk_t0);
+		if (nvt_can_poll_diff()) {
+			if (gpio_is_valid(ts->irq_gpio) && gpio_get_value(ts->irq_gpio)) {
+				mutex_unlock(&ts->lock);
+				if (nvt_diff_check_wq)
+					mod_delayed_work(nvt_diff_check_wq, &nvt_diff_check_work,
+							 msecs_to_jiffies(200));
+				return;
+			}
+			atomic_set(&nvt_diff_probe_in_progress, 1);
+			status = nvt_read_diff_frame_locked(&tm, log_sum);
+			atomic_set(&nvt_diff_probe_in_progress, 0);
+			did_read = true;
+		}
+		mutex_unlock(&ts->lock);
+	}
+	{
+		bool force_reset = false;
+		bool retry_probe_soon = false;
 
-		if (rec_ret != 0 && rec_ret != -EBUSY && rec_ret != -EAGAIN) {
-			if (diff_recovery_fail_cnt < 2) {
+		if (did_read) {
+			if (status == 0) {
+				diff_measure_fail_cnt = 0;
+				status = nvt_analyze_diff_frame(&tm, log_sum);
+			} else {
+				diff_peak_streak = 0;
+				if (status == -EIO || status == -ETIMEDOUT) {
+					if (++diff_measure_fail_cnt >= 2) {
+						diff_measure_fail_cnt = 0;
+						force_reset = true;
+						WRITE_ONCE(nvt_drift_detect_ts, ktime_get());
+						status = 1;
+					} else {
+						retry_probe_soon = true;
+					}
+				} else {
+					/* Only consecutive transport/handshake failures escalate. */
+					diff_measure_fail_cnt = 0;
+				}
+			}
+		}
+		if (status == -EBUSY) {
+			next_delay = msecs_to_jiffies(clamp_t(unsigned int, READ_ONCE(delay_after_touch_ms), 50U, 10000U));
+		} else if (status < 0) {
+			if (log_sum)
+				NVT_ERR("nvt_drift_monitor: measurement invalid (%d), skipping recovery\n", status);
+			if (retry_probe_soon)
+				next_delay = msecs_to_jiffies(200);
+			else
+				next_delay = msecs_to_jiffies(2000);
+		} else if (status > 0) {
+			int rec_ret = nvt_do_fw_recovery(force_reset);
+
+			if (rec_ret == 0) {
+				diff_recovery_fail_cnt = 0;
+				next_delay = msecs_to_jiffies(1000);
+			} else if (rec_ret == -EBUSY || rec_ret == -EAGAIN) {
+				next_delay = msecs_to_jiffies(clamp_t(unsigned int, READ_ONCE(recovery_backoff_ms), 100U, 2000U));
+			} else if (diff_recovery_fail_cnt < 2) {
 				diff_recovery_fail_cnt++;
 				next_delay = msecs_to_jiffies(1000);
 			} else {
-				if (log_sum)
-					NVT_ERR("nvt_drift_monitor: recovery failed after retries, backing off\n");
 				diff_recovery_fail_cnt = 0;
-				next_delay = msecs_to_jiffies(clamp_t(unsigned int, READ_ONCE(idle_interval_ms), 500, 60000));
-			}
-		} else {
-			if (diff_drift_streak <= 5) {
-				next_delay = msecs_to_jiffies(1000);
-			} else {
-				if (log_sum)
-					NVT_ERR("nvt_drift_monitor: touch is going crazy (streak=%u), falling back to idle interval\n",
-						diff_drift_streak);
-				next_delay = msecs_to_jiffies(clamp_t(unsigned int, READ_ONCE(idle_interval_ms), 500, 60000));
+				next_delay = msecs_to_jiffies(idle_ms);
 			}
 		}
 	}
-
-	if (bTouchIsAwake && READ_ONCE(drift_monitor_enable) && nvt_diff_check_wq)
-		queue_delayed_work(nvt_diff_check_wq, &nvt_diff_check_work, next_delay);
+	if (nvt_can_poll_diff() && nvt_diff_check_wq &&
+	    !delayed_work_pending(&nvt_diff_check_work))
+		mod_delayed_work(nvt_diff_check_wq, &nvt_diff_check_work, next_delay);
 }
 #endif /* #if NVT_TOUCH_DIFF_CHECK */
 
 #if NVT_TOUCH_WDT_RECOVERY
 static void nvt_wdt_recovery_work_func(struct work_struct *work)
 {
-	nvt_do_fw_recovery("WDT", true);
+	struct workqueue_struct *wq = READ_ONCE(nvt_wdt_recovery_wq);
+	int ret = nvt_do_fw_recovery(true);
+	bool can_retry = bTouchIsAwake && !(ts && ts->dev_pm_suspend);
+	unsigned int retry_ms;
+
+#if NVT_TOUCH_DIFF_CHECK
+	can_retry = can_retry && !atomic_read(&nvt_fb_is_blanked);
+#endif
+	can_retry = can_retry && wq && wq == READ_ONCE(nvt_wdt_recovery_wq);
+
+	/* Preserve requests blocked by another recovery or the retry backoff. */
+	if (can_retry && (ret == -EBUSY || ret == -EAGAIN)) {
+		retry_ms = clamp_t(unsigned int, READ_ONCE(recovery_backoff_ms),
+				   100U, 2000U);
+		mod_delayed_work(wq, &nvt_wdt_recovery_work,
+				 msecs_to_jiffies(retry_ms));
+		return;
+	}
+
+	/* A failed reload gets one bounded follow-up attempt. */
+	if (can_retry && ret < 0 && wdt_recovery_retry_count < 1) {
+		wdt_recovery_retry_count++;
+		retry_ms = clamp_t(unsigned int, READ_ONCE(recovery_backoff_ms),
+				   100U, 2000U);
+		mod_delayed_work(wq, &nvt_wdt_recovery_work,
+				 msecs_to_jiffies(retry_ms));
+		return;
+	}
+
+	wdt_recovery_retry_count = 0;
 	atomic_set(&wdt_recovery_pending, 0);
+
+#if NVT_TOUCH_DIFF_CHECK
+	if (nvt_can_poll_diff() && nvt_diff_check_wq)
+		mod_delayed_work(nvt_diff_check_wq, &nvt_diff_check_work,
+				 msecs_to_jiffies(min_t(unsigned int,
+					 READ_ONCE(idle_interval_ms), 1000U)));
+#endif
 }
 
 static uint8_t nvt_wdt_fw_recovery(uint8_t *point_data)
@@ -2062,7 +2465,8 @@ static uint8_t nvt_wdt_fw_recovery(uint8_t *point_data)
 
 	/* check pattern */
 	for (i = 1; i < 7; i++) {
-		if ((point_data[i] != 0xFD) && (point_data[i] != 0xFE)) {
+		if ((point_data[i] != 0xFD) && (point_data[i] != 0xFE) &&
+		    (point_data[i] != 0x7E) && (point_data[i] != 0x7F)) {
 			recovery_cnt = 0;
 			break;
 		}
@@ -2097,6 +2501,9 @@ static void nvt_release_all_fingers(void)
 	input_report_key(ts->input_dev, BTN_TOUCH, 0);
 	input_sync(ts->input_dev);
 	atomic_set(&active_fingers, 0);
+#if MT_PROTOCOL_B
+	nvt_hold_slot_mask = 0;
+#endif
 }
 
 #define POINT_DATA_LEN 65
@@ -2107,19 +2514,6 @@ Description:
 return:
 	n.a.
 *******************************************************/
-atomic_t touch_irq_pending = ATOMIC_INIT(0);
-
-bool nvt_touch_irq_asserted(void)
-{
-	return gpio_is_valid(ts->irq_gpio) && (gpio_get_value(ts->irq_gpio) == 0);
-}
-
-static irqreturn_t nvt_ts_hard_irq(int irq, void *data)
-{
-	atomic_set(&nvt_touch_irq_fired, 1);
-	return IRQ_WAKE_THREAD;
-}
-
 static irqreturn_t nvt_ts_work_func(int irq, void *data)
 {
 	int32_t ret = -1;
@@ -2146,59 +2540,29 @@ static irqreturn_t nvt_ts_work_func(int irq, void *data)
 #endif
 #endif
 
-	{
-		u64 now_ns = ktime_get_ns();
-		unsigned long flags;
-		unsigned int exp_us = READ_ONCE(expected_frame_period_us);
-
-		spin_lock_irqsave(&nvt_stats_lock, flags);
-		if (nvt_stats.last_irq_ns && now_ns > nvt_stats.last_irq_ns) {
-			u64 dt_ns = now_ns - nvt_stats.last_irq_ns;
-			nvt_latency_update(&nvt_stats.frame_dt, dt_ns);
-			if (atomic_read(&active_fingers) > 0 && exp_us > 0) {
-				u64 period_ns = (u64)exp_us * 1000ULL;
-				if (dt_ns > period_ns)
-					nvt_stats.missed_frames += div64_u64(dt_ns, period_ns) - 1ULL;
-			}
-		}
-		nvt_stats.last_irq_ns = now_ns;
-		nvt_stats.irq_frames++;
-		spin_unlock_irqrestore(&nvt_stats_lock, flags);
-	}
-
 	mutex_lock(&ts->lock);
-	atomic_set(&touch_irq_pending, 0);
 
-	if (unlikely(READ_ONCE(fifo_fast_read)) && likely(bTouchIsAwake) &&
-	    likely(atomic_read(&active_fingers) < 3)) {
-		/* 20 bytes = 1 addr + 3 finger slots (18B) + 4th slot header byte (fits in 32B HW FIFO) */
-		ret = nvt_ts_read_touch_packet(ts->client, point_data, 20);
-		if (likely(ret == 0)) {
-			uint8_t id0 = point_data[1] >> 3;
-			uint8_t id3 = point_data[19] >> 3;
-			uint8_t st3 = point_data[19] & 0x07;
-			bool has_4th = (id3 >= 1 && id3 <= ts->max_touch_num && (st3 == 0x01 || st3 == 0x02));
-			/* Fallback to full 66B DMA read only if 4th+ finger is actually active or special WDT/ESD code */
-			if (unlikely(has_4th || id0 == 0x1F || point_data[1] == 0x77 ||
-				     point_data[2] == 0xFF || point_data[3] == 0xFF || point_data[4] == 0xFF || point_data[5] == 0xFF ||
-				     point_data[2] == 0xFD || point_data[2] == 0xFE)) {
-				memset(point_data, 0, sizeof(point_data));
-				ret = nvt_ts_read_touch_packet(ts->client, point_data, POINT_DATA_LEN + 1);
-			}
-		}
-	} else {
-		ret = nvt_ts_read_touch_packet(ts->client, point_data, POINT_DATA_LEN + 1);
-	}
+	ret = nvt_ts_read_touch_packet(ts->client, point_data, POINT_DATA_LEN + 1);
 	if (unlikely(ret < 0)) {
-		nvt_release_all_fingers();
-		NVT_ERR("CTP_SPI_READ failed.(%d)\n", ret);
+		bool had_fingers = atomic_read(&active_fingers) > 0;
+		bool sched_rec = false;
+		if (READ_ONCE(debug_logs))
+			NVT_ERR("CTP_SPI_READ failed.(%d)\n", ret);
 #if NVT_TOUCH_WDT_RECOVERY
 		if (++spi_err_cnt >= 3) {
 			spi_err_cnt = 0;
-			NVT_ERR("SPI consecutive errors, scheduling async recovery\n");
-			if (nvt_wdt_recovery_wq && !atomic_xchg(&wdt_recovery_pending, 1))
-				queue_work(nvt_wdt_recovery_wq, &nvt_wdt_recovery_work);
+			if (READ_ONCE(debug_logs))
+				NVT_ERR("SPI consecutive errors, scheduling async recovery\n");
+			sched_rec = nvt_queue_wdt_recovery() ||
+				    atomic_read(&wdt_recovery_pending);
 		}
+#endif
+#if NVT_TOUCH_DIFF_CHECK
+		if (!sched_rec && had_fingers && bTouchIsAwake &&
+		    !atomic_read(&nvt_fb_is_blanked) && !(ts && ts->dev_pm_suspend) &&
+		    READ_ONCE(drift_monitor_enable) && nvt_diff_check_wq)
+			mod_delayed_work(nvt_diff_check_wq, &nvt_diff_check_work,
+					 msecs_to_jiffies(clamp_t(unsigned int, READ_ONCE(delay_after_touch_ms), 50U, 10000U)));
 #endif
 		goto XFER_ERROR;
 	}
@@ -2211,8 +2575,7 @@ static irqreturn_t nvt_ts_work_func(int irq, void *data)
 	if (nvt_wdt_fw_recovery(point_data)) {
 		NVT_ERR("WDT pattern detected, scheduling async recovery\n");
 		nvt_release_all_fingers();
-		if (nvt_wdt_recovery_wq && !atomic_xchg(&wdt_recovery_pending, 1))
-			queue_work(nvt_wdt_recovery_wq, &nvt_wdt_recovery_work);
+		nvt_queue_wdt_recovery();
 		goto XFER_ERROR;
 	}
 #endif /* #if NVT_TOUCH_WDT_RECOVERY */
@@ -2224,8 +2587,7 @@ static irqreturn_t nvt_ts_work_func(int irq, void *data)
 		nvt_release_all_fingers();
 		nvt_esd_check_enable(true);
 #if NVT_TOUCH_WDT_RECOVERY
-		if (nvt_wdt_recovery_wq && !atomic_xchg(&wdt_recovery_pending, 1))
-			queue_work(nvt_wdt_recovery_wq, &nvt_wdt_recovery_work);
+		nvt_queue_wdt_recovery();
 #endif
 		goto XFER_ERROR;
 	}
@@ -2247,7 +2609,10 @@ static irqreturn_t nvt_ts_work_func(int irq, void *data)
 		if ((input_id == 0) || (input_id > ts->max_touch_num))
 			continue;
 
-		if (likely(((point_data[position] & 0x07) == 0x01) || ((point_data[position] & 0x07) == 0x02))) {	//finger down (enter & moving)
+		if (likely(((point_data[position] & 0x07) == 0x01) ||
+			   ((point_data[position] & 0x07) == 0x02) ||
+			   (((point_data[position] & 0x07) == 0x03) &&
+			    (nvt_hold_slot_mask & (1U << (input_id - 1)))))) {	//finger down (enter & moving)
 #if NVT_TOUCH_ESD_PROTECT
 			/* update interrupt timer */
 			irq_timer = jiffies;
@@ -2285,6 +2650,14 @@ static irqreturn_t nvt_ts_work_func(int irq, void *data)
 		}
 	}
 
+	{
+		uint32_t new_mask = 0;
+		for (i = 0; i < ts->max_touch_num; i++) {
+			if (press_id[i])
+				new_mask |= 1U << i;
+		}
+		nvt_hold_slot_mask = new_mask;
+	}
 	input_report_key(ts->input_dev, BTN_TOUCH, (finger_cnt > 0));
 #else /* MT_PROTOCOL_B */
 	if (finger_cnt == 0) {
@@ -2293,20 +2666,23 @@ static irqreturn_t nvt_ts_work_func(int irq, void *data)
 	}
 #endif /* MT_PROTOCOL_B */
 
+#if NVT_TOUCH_DIFF_CHECK
 	{
 		int prev_fingers = atomic_xchg(&active_fingers, finger_cnt);
-#if NVT_TOUCH_DIFF_CHECK
+
 		if (nvt_diff_check_wq) {
-			if (prev_fingers == 0 && finger_cnt > 0) {
+			if (prev_fingers == 0 && finger_cnt > 0)
 				cancel_delayed_work(&nvt_diff_check_work);
-			} else if (prev_fingers > 0 && finger_cnt == 0 &&
-				   bTouchIsAwake && READ_ONCE(drift_monitor_enable)) {
-				unsigned int rdelay = clamp_t(unsigned int, READ_ONCE(delay_after_touch_ms), 50, 10000);
-				mod_delayed_work(nvt_diff_check_wq, &nvt_diff_check_work, msecs_to_jiffies(rdelay));
-			}
+			else if (prev_fingers > 0 && finger_cnt == 0 &&
+				 bTouchIsAwake && !atomic_read(&nvt_fb_is_blanked) &&
+				 !ts->dev_pm_suspend && READ_ONCE(drift_monitor_enable))
+				mod_delayed_work(nvt_diff_check_wq, &nvt_diff_check_work,
+						 msecs_to_jiffies(clamp_t(unsigned int, READ_ONCE(delay_after_touch_ms), 50, 10000)));
 		}
-#endif
 	}
+#else
+	atomic_set(&active_fingers, finger_cnt);
+#endif
 #if NVT_TOUCH_ESD_PROTECT
 	if (finger_cnt > 0)
 		atomic_set(&irq_empty_cnt, 0);
@@ -2335,9 +2711,6 @@ static irqreturn_t nvt_ts_work_func(int irq, void *data)
 XFER_ERROR:
 
 	mutex_unlock(&ts->lock);
-	WRITE_ONCE(nvt_last_frame_irq_jiffies, jiffies);
-	if (atomic_cmpxchg(&nvt_wait_frame_end, 1, 0) == 1)
-		wake_up(&nvt_frame_end_wq);
 
 	return IRQ_HANDLED;
 }
@@ -2362,10 +2735,13 @@ static int8_t nvt_ts_check_chip_ver_trim(void)
 	//---Check for 5 times---
 	for (retry = 5; retry > 0; retry--) {
 
-		nvt_bootloader_reset();
+		ret = nvt_bootloader_reset();
+		if (ret < 0)
+			continue;
 
-		//---set xdata index to 0x1F64E---
-		nvt_set_page(0x1F64E);
+		ret = nvt_set_page(0x1F64E);
+		if (ret < 0)
+			continue;
 
 		buf[0] = 0x4E;
 		buf[1] = 0x00;
@@ -2374,7 +2750,9 @@ static int8_t nvt_ts_check_chip_ver_trim(void)
 		buf[4] = 0x00;
 		buf[5] = 0x00;
 		buf[6] = 0x00;
-		CTP_SPI_READ(ts->client, buf, 7);
+		ret = CTP_SPI_READ(ts->client, buf, 7);
+		if (ret < 0)
+			continue;
 		NVT_LOG("buf[1]=0x%02X, buf[2]=0x%02X, buf[3]=0x%02X, buf[4]=0x%02X, buf[5]=0x%02X, buf[6]=0x%02X\n",
 			buf[1], buf[2], buf[3], buf[4], buf[5], buf[6]);
 
@@ -2551,33 +2929,14 @@ exit:
 #endif
 
 #if LCT_TP_WORK_EN
-static void nvt_ts_release_all_finger(void)
-{
-	struct input_dev *input_dev = ts->input_dev;
-#if MT_PROTOCOL_B
-	u32 finger_count = 0;
-	u32 max_touches = ts->max_touch_num;
-#endif
-
-	mutex_lock(&ts->lock);
-#if MT_PROTOCOL_B
-	for (finger_count = 0; finger_count < max_touches; finger_count++) {
-		input_mt_slot(input_dev, finger_count);
-		input_mt_report_slot_state(input_dev, MT_TOOL_FINGER, false);
-	}
-#else
-	input_mt_sync(input_dev);
-#endif
-	input_report_key(input_dev, BTN_TOUCH, 0);
-	input_sync(input_dev);
-	mutex_unlock(&ts->lock);
-	NVT_LOG("release all finger\n");
-}
-
 int lct_nvt_tp_work_callback(bool en)
 {
 	nvt_irq_enable(en);
-	if (!en) nvt_ts_release_all_finger();
+	if (!en) {
+		mutex_lock(&ts->lock);
+		nvt_release_all_fingers();
+		mutex_unlock(&ts->lock);
+	}
 	set_lct_tp_work_status(en);
 	NVT_LOG("%s Touchpad\n", en?"Enable":"Disable");
 	return 0;
@@ -2598,9 +2957,12 @@ static int lct_tp_get_screen_angle_callback(void)
 
 	NVT_LOG("++\n");
 
-	mutex_lock(&ts->lock);
-
 	msleep(35);
+	mutex_lock(&ts->lock);
+	if (!bTouchIsAwake) {
+		mutex_unlock(&ts->lock);
+		return -EBUSY;
+	}
 
 	//--set xdata index to EVENT_BUF_ADDR ---
 	ret = nvt_set_page(ts->mmap->EVENT_BUF_ADDR | EVENT_MAP_HOST_CMD);
@@ -2691,15 +3053,13 @@ static int32_t nvt_ts_probe(struct spi_device *client)
 
 	NVT_LOG("start\n");
 
-	spi_geni_master_dev = NULL;
-
 	ts = kzalloc(sizeof(struct nvt_ts_data), GFP_KERNEL);
 	if (IS_ERR_OR_NULL(ts)) {
 		NVT_ERR("failed to allocated memory for nvt ts data\n");
 		return -ENOMEM;
 	}
 
-	ts->xbuf = (uint8_t *)kzalloc((NVT_TRANSFER_LEN+1), GFP_KERNEL);
+	ts->xbuf = (uint8_t *)kzalloc((NVT_TRANSFER_LEN+1), GFP_KERNEL | GFP_DMA);
 	if(IS_ERR_OR_NULL(ts->xbuf)) {
 		NVT_ERR("kzalloc for xbuf failed!\n");
 		if (ts) {
@@ -2811,7 +3171,6 @@ static int32_t nvt_ts_probe(struct spi_device *client)
 
 	mutex_init(&ts->lock);
 	mutex_init(&ts->xbuf_lock);
-	mutex_init(&ts->reg_lock);
 
 	//---eng reset before TP_RESX high
 	nvt_eng_reset();
@@ -2820,7 +3179,6 @@ static int32_t nvt_ts_probe(struct spi_device *client)
 	gpio_set_value(ts->reset_gpio, 0);
 	usleep_range(1000, 1200);
 	gpio_set_value(ts->reset_gpio, 1);
-	usleep_range(10000, 11000);
 #endif
 
 	// need 10ms delay after POR(power on reset)
@@ -2907,7 +3265,7 @@ static int32_t nvt_ts_probe(struct spi_device *client)
 	if (client->irq) {
 		NVT_LOG("int_trigger_type=%d\n", ts->int_trigger_type);
 		ts->irq_enabled = true;
-		ret = request_threaded_irq(client->irq, nvt_ts_hard_irq, nvt_ts_work_func,
+		ret = request_threaded_irq(client->irq, NULL, nvt_ts_work_func,
 				ts->int_trigger_type | IRQF_ONESHOT, NVT_SPI_NAME, ts);
 		if (ret != 0) {
 			NVT_ERR("request irq failed. ret=%d\n", ret);
@@ -2944,24 +3302,26 @@ static int32_t nvt_ts_probe(struct spi_device *client)
 			kobject_put(builtin_mod);
 	}
 	if (nvt_dm_mod_kobj) {
+		if (sysfs_create_file(nvt_dm_mod_kobj, &nvt_attr_drift_log.attr))
+			NVT_ERR("nvt_drift_monitor: failed to create root drift_log\n");
+		if (sysfs_create_file(nvt_dm_mod_kobj, &nvt_attr_info.attr))
+			NVT_ERR("nvt_drift_monitor: failed to create info\n");
 		nvt_dm_params_kobj = kobject_create_and_add("parameters", nvt_dm_mod_kobj);
-		if (nvt_dm_params_kobj) {
-			if (sysfs_create_group(nvt_dm_params_kobj, &nvt_dm_attr_group)) {
+		if (!nvt_dm_params_kobj || sysfs_create_group(nvt_dm_params_kobj, &nvt_dm_attr_group)) {
+			if (nvt_dm_params_kobj) {
 				kobject_put(nvt_dm_params_kobj);
 				nvt_dm_params_kobj = NULL;
-			} else {
-				nvt_dm_test_kobj = kobject_create_and_add("test_functions", nvt_dm_params_kobj);
-				if (nvt_dm_test_kobj && sysfs_create_group(nvt_dm_test_kobj, &nvt_dm_test_attr_group)) {
-					kobject_put(nvt_dm_test_kobj);
-					nvt_dm_test_kobj = NULL;
-				}
 			}
+			kobject_put(nvt_dm_mod_kobj);
+			nvt_dm_mod_kobj = NULL;
 		}
 	}
 	INIT_DELAYED_WORK(&nvt_diff_check_work, nvt_diff_check_func);
 	nvt_diff_check_wq = alloc_workqueue("nvt_diff_check_wq", WQ_MEM_RECLAIM, 1);
-	if (nvt_diff_check_wq && READ_ONCE(drift_monitor_enable))
-		queue_delayed_work(nvt_diff_check_wq, &nvt_diff_check_work, msecs_to_jiffies(1000));
+	if (!nvt_diff_check_wq) {
+		WRITE_ONCE(drift_monitor_enable, false);
+		NVT_ERR("nvt_diff_check_wq allocation failed; DIFF monitor disabled\n");
+	}
 #endif
 #if NVT_TOUCH_ESD_PROTECT
 	INIT_DELAYED_WORK(&nvt_esd_check_work, nvt_esd_check_func);
@@ -3071,16 +3431,16 @@ static int32_t nvt_ts_probe(struct spi_device *client)
 	if (!nvt_wdt_recovery_wq) {
 		NVT_ERR("nvt_wdt_recovery_wq create failed\n");
 		ret = -ENOMEM;
-		goto err_create_nvt_fwu_wq_failed;
+		goto err_create_nvt_ts_workqueue_failed;
 	}
-	INIT_WORK(&nvt_wdt_recovery_work, nvt_wdt_recovery_work_func);
-	last_wdt_recovery_jiffies = jiffies - msecs_to_jiffies(2000);
+	INIT_DELAYED_WORK(&nvt_wdt_recovery_work, nvt_wdt_recovery_work_func);
 #endif
 
 	bTouchIsAwake = 1;
 #if NVT_TOUCH_DIFF_CHECK
-	if (READ_ONCE(game_mode_boost))
-		nvt_apply_game_mode_boost(true);
+	if (nvt_diff_check_wq && READ_ONCE(drift_monitor_enable))
+		mod_delayed_work(nvt_diff_check_wq, &nvt_diff_check_work,
+				 msecs_to_jiffies(clamp_t(unsigned int, READ_ONCE(idle_interval_ms), 500U, 60000U)));
 #endif
 	NVT_LOG("end\n");
 
@@ -3098,12 +3458,6 @@ static int32_t nvt_ts_probe(struct spi_device *client)
 	g_touchscreen_usb_pulgin.event_callback = nvt_ts_usb_event_callback;
 #endif
 
-	//spi bus pm_runtime_get
-//	spi_geni_master_dev = lct_get_spi_geni_master_dev(ts->client->master);
-	if (spi_geni_master_dev) {
-		if (pm_runtime_get(spi_geni_master_dev))
-			NVT_ERR("pm_runtime_get fail!\n");
-	}
 
 	return 0;
 
@@ -3145,11 +3499,6 @@ nvt_flash_proc_deinit();
 err_flash_proc_init_failed:
 #endif
 #if NVT_TOUCH_DIFF_CHECK
-	if (nvt_dm_test_kobj) {
-		sysfs_remove_group(nvt_dm_test_kobj, &nvt_dm_test_attr_group);
-		kobject_put(nvt_dm_test_kobj);
-		nvt_dm_test_kobj = NULL;
-	}
 	if (nvt_dm_params_kobj) {
 		sysfs_remove_group(nvt_dm_params_kobj, &nvt_dm_attr_group);
 		kobject_put(nvt_dm_params_kobj);
@@ -3183,8 +3532,9 @@ err_create_nvt_fwu_wq_failed:
 #endif
 #if NVT_TOUCH_WDT_RECOVERY
 	if (nvt_wdt_recovery_wq) {
-		cancel_work_sync(&nvt_wdt_recovery_work);
+		cancel_delayed_work_sync(&nvt_wdt_recovery_work);
 		atomic_set(&wdt_recovery_pending, 0);
+		wdt_recovery_retry_count = 0;
 		destroy_workqueue(nvt_wdt_recovery_wq);
 		nvt_wdt_recovery_wq = NULL;
 	}
@@ -3243,10 +3593,13 @@ static int32_t nvt_ts_remove(struct spi_device *client)
 	NVT_LOG("Removing driver...\n");
 
 #if defined(CONFIG_FB)
-	if (ts->workqueue)
-		destroy_workqueue(ts->workqueue);
 	if (fb_unregister_client(&ts->fb_notif))
 		NVT_ERR("Error occurred while unregistering fb_notifier.\n");
+	if (ts->workqueue) {
+		cancel_work_sync(&ts->resume_work);
+		destroy_workqueue(ts->workqueue);
+		ts->workqueue = NULL;
+	}
 #elif defined(CONFIG_HAS_EARLYSUSPEND)
 	unregister_early_suspend(&ts->early_suspend);
 #endif
@@ -3273,12 +3626,11 @@ static int32_t nvt_ts_remove(struct spi_device *client)
 	nvt_flash_proc_deinit();
 #endif
 
+	bTouchIsAwake = 0;
+	nvt_irq_enable(false);
+	free_irq(client->irq, ts);
+
 #if NVT_TOUCH_DIFF_CHECK
-	if (nvt_dm_test_kobj) {
-		sysfs_remove_group(nvt_dm_test_kobj, &nvt_dm_test_attr_group);
-		kobject_put(nvt_dm_test_kobj);
-		nvt_dm_test_kobj = NULL;
-	}
 	if (nvt_dm_params_kobj) {
 		sysfs_remove_group(nvt_dm_params_kobj, &nvt_dm_attr_group);
 		kobject_put(nvt_dm_params_kobj);
@@ -3289,9 +3641,10 @@ static int32_t nvt_ts_remove(struct spi_device *client)
 		nvt_dm_mod_kobj = NULL;
 	}
 	if (nvt_diff_check_wq) {
-		cancel_delayed_work_sync(&nvt_diff_check_work);
-		destroy_workqueue(nvt_diff_check_wq);
+		struct workqueue_struct *wq = nvt_diff_check_wq;
 		nvt_diff_check_wq = NULL;
+		cancel_delayed_work_sync(&nvt_diff_check_work);
+		destroy_workqueue(wq);
 	}
 #endif
 #if NVT_TOUCH_ESD_PROTECT
@@ -3317,15 +3670,16 @@ static int32_t nvt_ts_remove(struct spi_device *client)
 
 #if NVT_TOUCH_WDT_RECOVERY
 	if (nvt_wdt_recovery_wq) {
-		cancel_work_sync(&nvt_wdt_recovery_work);
-		atomic_set(&wdt_recovery_pending, 0);
-		destroy_workqueue(nvt_wdt_recovery_wq);
+		struct workqueue_struct *wq = nvt_wdt_recovery_wq;
 		nvt_wdt_recovery_wq = NULL;
+		cancel_delayed_work_sync(&nvt_wdt_recovery_work);
+		atomic_set(&wdt_recovery_pending, 0);
+		wdt_recovery_retry_count = 0;
+		destroy_workqueue(wq);
 	}
 #endif
 
-	nvt_irq_enable(false);
-	free_irq(client->irq, ts);
+	pm_runtime_disable(&ts->client->dev);
 
 	mutex_destroy(&ts->xbuf_lock);
 	mutex_destroy(&ts->lock);
@@ -3364,10 +3718,13 @@ static void nvt_ts_shutdown(struct spi_device *client)
 	nvt_irq_enable(false);
 
 #if defined(CONFIG_FB)
-	if (ts->workqueue)
-		destroy_workqueue(ts->workqueue);
 	if (fb_unregister_client(&ts->fb_notif))
 		NVT_ERR("Error occurred while unregistering fb_notifier.\n");
+	if (ts->workqueue) {
+		cancel_work_sync(&ts->resume_work);
+		destroy_workqueue(ts->workqueue);
+		ts->workqueue = NULL;
+	}
 #elif defined(CONFIG_HAS_EARLYSUSPEND)
 	unregister_early_suspend(&ts->early_suspend);
 #endif
@@ -3391,12 +3748,10 @@ static void nvt_ts_shutdown(struct spi_device *client)
 	nvt_flash_proc_deinit();
 #endif
 
+	bTouchIsAwake = 0;
+	nvt_irq_enable(false);
+
 #if NVT_TOUCH_DIFF_CHECK
-	if (nvt_dm_test_kobj) {
-		sysfs_remove_group(nvt_dm_test_kobj, &nvt_dm_test_attr_group);
-		kobject_put(nvt_dm_test_kobj);
-		nvt_dm_test_kobj = NULL;
-	}
 	if (nvt_dm_params_kobj) {
 		sysfs_remove_group(nvt_dm_params_kobj, &nvt_dm_attr_group);
 		kobject_put(nvt_dm_params_kobj);
@@ -3407,9 +3762,10 @@ static void nvt_ts_shutdown(struct spi_device *client)
 		nvt_dm_mod_kobj = NULL;
 	}
 	if (nvt_diff_check_wq) {
-		cancel_delayed_work_sync(&nvt_diff_check_work);
-		destroy_workqueue(nvt_diff_check_wq);
+		struct workqueue_struct *wq = nvt_diff_check_wq;
 		nvt_diff_check_wq = NULL;
+		cancel_delayed_work_sync(&nvt_diff_check_work);
+		destroy_workqueue(wq);
 	}
 #endif
 #if NVT_TOUCH_ESD_PROTECT
@@ -3431,10 +3787,12 @@ static void nvt_ts_shutdown(struct spi_device *client)
 
 #if NVT_TOUCH_WDT_RECOVERY
 	if (nvt_wdt_recovery_wq) {
-		cancel_work_sync(&nvt_wdt_recovery_work);
-		atomic_set(&wdt_recovery_pending, 0);
-		destroy_workqueue(nvt_wdt_recovery_wq);
+		struct workqueue_struct *wq = nvt_wdt_recovery_wq;
 		nvt_wdt_recovery_wq = NULL;
+		cancel_delayed_work_sync(&nvt_wdt_recovery_work);
+		atomic_set(&wdt_recovery_pending, 0);
+		wdt_recovery_retry_count = 0;
+		destroy_workqueue(wq);
 	}
 #endif
 
@@ -3468,26 +3826,33 @@ static int32_t nvt_ts_suspend(struct device *dev)
 #if WAKEUP_GESTURE
 	if (!ts->is_gesture_mode) {
 		nvt_irq_enable(false);
-		//spi bus pm_runtime_get
-		if (spi_geni_master_dev) {
-			if (pm_runtime_put(spi_geni_master_dev))
-				NVT_ERR("pm_runtime_put fail!\n");
-		}
 	}
 #else
 	nvt_irq_enable(false);
 #endif
 
 	mutex_lock(&ts->lock);
-	bTouchIsAwake = 0;
+	if (!bTouchIsAwake) {
+		mutex_unlock(&ts->lock);
+		return 0;
+	}
+	mutex_lock(&nvt_irq_mutex);
+	WRITE_ONCE(bTouchIsAwake, 0);
+	mutex_unlock(&nvt_irq_mutex);
 #if NVT_USB_PLUGIN
 	WRITE_ONCE(last_nvt_usb_state, -1);
 #endif
 	mutex_unlock(&ts->lock);
 
+	/* Close the race with a recovery that re-enabled IRQ just before suspend. */
+#if WAKEUP_GESTURE
+	if (!ts->is_gesture_mode)
+		nvt_irq_enable(false);
+#else
+	nvt_irq_enable(false);
+#endif
+
 #if NVT_TOUCH_DIFF_CHECK
-	atomic_set(&nvt_wait_frame_end, 0);
-	wake_up(&nvt_frame_end_wq);
 	if (nvt_diff_check_wq)
 		cancel_delayed_work_sync(&nvt_diff_check_work);
 #endif
@@ -3499,12 +3864,18 @@ static int32_t nvt_ts_suspend(struct device *dev)
 
 #if NVT_TOUCH_WDT_RECOVERY
 	if (nvt_wdt_recovery_wq) {
-		cancel_work_sync(&nvt_wdt_recovery_work);
+		cancel_delayed_work_sync(&nvt_wdt_recovery_work);
 		atomic_set(&wdt_recovery_pending, 0);
+		wdt_recovery_retry_count = 0;
 	}
 #endif
 
 	mutex_lock(&ts->lock);
+	if (bTouchIsAwake) {
+		mutex_unlock(&ts->lock);
+		NVT_LOG("Touch is already resume\n");
+		return 0;
+	}
 
 	NVT_LOG("start\n");
 
@@ -3530,10 +3901,9 @@ static int32_t nvt_ts_suspend(struct device *dev)
 	CTP_SPI_WRITE(ts->client, buf, 2);
 #endif // WAKEUP_GESTURE
 
-	mutex_unlock(&ts->lock);
-
-	/* release all touches and reset active_fingers counter */
+	/* release all touches and reset active_fingers counter under ts->lock */
 	nvt_release_all_fingers();
+	mutex_unlock(&ts->lock);
 
 	msleep(50);
 
@@ -3552,6 +3922,12 @@ return:
 static int32_t nvt_ts_resume(struct device *dev)
 {
 	int32_t ret = 0;
+
+	if (atomic_read(&nvt_fb_is_blanked) || (ts && ts->dev_pm_suspend)) {
+		if (READ_ONCE(debug_logs))
+			NVT_LOG("Skip touch resume while display is blanked or in pm_suspend\n");
+		return 0;
+	}
 
 	if (bTouchIsAwake) {
 		NVT_LOG("Touch is already resume\n");
@@ -3573,41 +3949,51 @@ static int32_t nvt_ts_resume(struct device *dev)
 #if NVT_TOUCH_SUPPORT_HW_RST
 	gpio_set_value(ts->reset_gpio, 1);
 #endif
-	ret = nvt_update_firmware(ts->boot_update_firmware_name);
+	ret = ts->x_num ? nvt_update_firmware_fast(ts->boot_update_firmware_name)
+			: nvt_update_firmware(ts->boot_update_firmware_name);
 	if (ret) {
 		NVT_ERR("download firmware failed (%d), abort resume\n", ret);
 		mutex_unlock(&ts->lock);
 		return ret;
 	}
-	if (nvt_check_fw_reset_state(RESET_STATE_REK))
-		NVT_LOG("firmware reset state REK check timed out, continuing resume\n");
+
+	nvt_release_all_fingers();
+	bTouchIsAwake = 1;
 
 #if WAKEUP_GESTURE
-	if (!ts->is_gesture_mode) {
+	if (ts->is_gesture_mode)
+		disable_irq_wake(ts->client->irq);
+	else
 		nvt_irq_enable(true);
-		//spi bus pm_runtime_get
-		if (spi_geni_master_dev) {
-			if (pm_runtime_get(spi_geni_master_dev))
-				NVT_ERR("pm_runtime_get fail!\n");
-		}
-	}
 #else
 	nvt_irq_enable(true);
 #endif
 
 #if NVT_TOUCH_DIFF_CHECK
 	if (nvt_diff_check_wq && READ_ONCE(drift_monitor_enable))
-		queue_delayed_work(nvt_diff_check_wq, &nvt_diff_check_work, msecs_to_jiffies(1000));
+		mod_delayed_work(nvt_diff_check_wq, &nvt_diff_check_work,
+				 msecs_to_jiffies(max(2000U, clamp_t(unsigned int, READ_ONCE(idle_interval_ms), 500U, 60000U))));
 #endif
 #if NVT_TOUCH_ESD_PROTECT
 	nvt_esd_check_enable(true);
 	queue_delayed_work(nvt_esd_check_wq, &nvt_esd_check_work,
 			msecs_to_jiffies(NVT_TOUCH_ESD_CHECK_PERIOD));
-#endif /* #if NVT_TOUCH_ESD_PROTECT */
-
-	bTouchIsAwake = 1;
+#endif
 
 	mutex_unlock(&ts->lock);
+
+	/*
+	 * If INT went high before enable_irq() unmasked the EDGE_RISING line,
+	 * drain one packet now so NT36525B clears INT and resumes edge pulses.
+	 */
+	if (gpio_is_valid(ts->irq_gpio) && gpio_get_value(ts->irq_gpio)) {
+		uint8_t dummy[POINT_DATA_LEN + 1 + DUMMY_BYTES] = {0};
+
+		mutex_lock(&ts->lock);
+		if (bTouchIsAwake && gpio_get_value(ts->irq_gpio))
+			(void)nvt_ts_read_touch_packet(ts->client, dummy, POINT_DATA_LEN + 1);
+		mutex_unlock(&ts->lock);
+	}
 
 #if WAKEUP_GESTURE
 	if (ts->delay_gesture) {
@@ -3668,10 +4054,12 @@ static void nvt_ts_resume_work(struct work_struct *work)
 }
 void esd_resume(int flag)
 {
-	if(flag == 1)
-		queue_work(ts->workqueue, &ts->resume_work);
-	else
+	if (flag == 1) {
+		if (!atomic_read(&nvt_fb_is_blanked) && (!ts || !ts->dev_pm_suspend))
+			queue_work(ts->workqueue, &ts->resume_work);
+	} else {
 		nvt_ts_suspend(&ts->client->dev);
+	}
 }
 static int nvt_fb_notifier_callback(struct notifier_block *self, unsigned long event, void *data)
 {
@@ -3683,15 +4071,30 @@ static int nvt_fb_notifier_callback(struct notifier_block *self, unsigned long e
 	if (evdata && evdata->data && event == FB_EARLY_EVENT_BLANK) {
 		blank = evdata->data;
 		if (*blank == FB_BLANK_POWERDOWN) {
+			atomic_set(&nvt_fb_is_blanked, 1);
+			atomic_set(&nvt_early_unblank_seen, 0);
 			NVT_LOG("event=%lu, *blank=%d\n", event, *blank);
 			nvt_ts_suspend(&ts_data->client->dev);
+		} else if (*blank == FB_BLANK_UNBLANK) {
+			atomic_set(&nvt_early_unblank_seen, 1);
 		}
 	} else if (evdata && evdata->data && event == FB_EVENT_BLANK) {
 		blank = evdata->data;
 		if (*blank == FB_BLANK_UNBLANK) {
+			if (!atomic_read(&nvt_early_unblank_seen) || ts_data->dev_pm_suspend) {
+				if (READ_ONCE(debug_logs))
+					NVT_LOG("Ignoring spurious FB_EVENT_BLANK UNBLANK during sleep (early=%d, pm_susp=%d)\n",
+						atomic_read(&nvt_early_unblank_seen), ts_data->dev_pm_suspend);
+				return 0;
+			}
+			atomic_set(&nvt_fb_is_blanked, 0);
 			NVT_LOG("event=%lu, *blank=%d\n", event, *blank);
 			nvt_ts_resume(&ts_data->client->dev);
-			//queue_work(ts->workqueue, &ts->resume_work);
+		} else if (*blank == FB_BLANK_POWERDOWN) {
+			atomic_set(&nvt_fb_is_blanked, 1);
+			atomic_set(&nvt_early_unblank_seen, 0);
+			if (bTouchIsAwake)
+				nvt_ts_suspend(&ts_data->client->dev);
 		}
 	}
 
@@ -3860,6 +4263,11 @@ static void __exit nvt_driver_exit(void)
 {
 	NVT_LOG("exit tp driver ...\n");
 	spi_unregister_driver(&nvt_spi_driver);
+}
+
+bool nvt_is_busy_or_blanked(void)
+{
+	return atomic_read(&nvt_fb_is_blanked) || atomic_read(&recovery_in_progress);
 }
 
 late_initcall(nvt_driver_init);
